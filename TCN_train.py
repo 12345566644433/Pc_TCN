@@ -1,4 +1,7 @@
 import json
+import argparse
+import random
+from train.paths import Paths, run_id, read_config
 import torch
 import numpy as np
 from torch.utils.data import DataLoader
@@ -6,11 +9,10 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 from train.models import GeoOnlyModel, HybridPcModel, XGBoostUncertaintyBranch
 from train.dataset import HybridDataset
-from train.trainer import train_model
+from train.trainer import train_model, selection_score
 from train.data_utils import load_hybrid_data
 from train.evaluate import evaluate_best_model
 from logger import logger, setup_file_handler
-from datetime import datetime
 
 
 class _GeoOnlyDataset:
@@ -44,6 +46,7 @@ def train_geo_only(model, geo_seq, labels, val_geo, val_labels, cfg, device, tim
 
     model.to(device)
     best_mae = float('inf')
+    best_score = float('inf')
     best_state = None
     patience = 0
 
@@ -72,9 +75,12 @@ def train_geo_only(model, geo_seq, labels, val_geo, val_labels, cfg, device, tim
                 gts.extend(lbl.cpu().numpy().flatten())
         val_loss /= len(val_ds)
         val_mae = float(np.mean(np.abs(np.array(preds) - np.array(gts))))
-        scheduler.step(val_mae)
+        sigma = float(np.std(np.array(preds) - np.array(gts)))
+        score = selection_score(val_mae, sigma)
+        scheduler.step(score)
 
-        if val_mae < best_mae:
+        if score < best_score:
+            best_score = score
             best_mae = val_mae
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             patience = 0
@@ -89,20 +95,37 @@ def train_geo_only(model, geo_seq, labels, val_geo, val_labels, cfg, device, tim
             break
 
     model.load_state_dict(best_state)
-    torch.save(best_state, f'params/geo_only_{timestamp}.pth')
+    torch.save(best_state, Paths.from_config(cfg).models / f'geo_only_{timestamp}.pth')
     logger.info(f"[Geo-Only] Best model saved (Val MAE={best_mae:.4f})")
 
 
 if __name__ == "__main__":
-    with open('config.json') as f:
-        cfg = json.load(f)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    setup_file_handler(timestamp)
-
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--config', default='config.json')
+    parser.add_argument('--tag', default='')
+    parser.add_argument('--fine-tune-parent', help='Saved run to refine with its TCN frozen')
+    parser.add_argument('--fine-tune-seed', type=int, default=42)
+    args = parser.parse_args()
+    cfg = read_config(args.config)
+    paths = Paths.from_config(cfg)
+    if args.fine_tune_parent:
+        from experiments.tune_fusion import run
+        run(args.fine_tune_parent, ['film_control'], seed=args.fine_tune_seed, paths=paths, tag=args.tag)
+        raise SystemExit(0)
+    timestamp = run_id(args.tag)
+    paths.create_outputs()
+    setup_file_handler(timestamp, paths.logs)
+    seed = cfg['training'].get('seed', 42)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.set_num_threads(4)
     (train_geo, train_unc, train_labels,
      val_geo, val_unc, val_labels) = load_hybrid_data(
-        cfg['data']['feature_path'], cfg['data']['label_path'],
-        test_size=cfg['data']['test_size'], random_state=cfg['data']['random_state'])
+        cfg, scaler_path=paths.models / f'scaler_{timestamp}.npz')
+    with (paths.models / f'config_{timestamp}.json').open('x', encoding='utf-8') as f:
+        json.dump(cfg, f, indent=2)
 
     eps = 1e-10
     log_min, log_max = cfg['training']['log_target_min'], cfg['training']['log_target_max']
@@ -148,14 +171,15 @@ if __name__ == "__main__":
         max_depth=xgb_cfg.get('max_depth', 4),
         learning_rate=xgb_cfg.get('learning_rate', 0.05),
         subsample=xgb_cfg.get('subsample', 0.8),
-        colsample_bytree=xgb_cfg.get('colsample_bytree', 0.8))
+        colsample_bytree=xgb_cfg.get('colsample_bytree', 0.8), random_state=seed)
     xgb_branch.fit(train_unc, residuals)
+    xgb_branch.model.save_model(paths.models / f'xgb_{timestamp}.json')
     logger.info(f"XGBoost on residuals: {xgb_branch.n_trees} trees")
 
     train_leaves, train_xgb_pred = xgb_branch.transform(train_unc)
     val_leaves, val_xgb_pred = xgb_branch.transform(val_unc)
 
-    max_leaves = xgb_cfg.get('max_leaves', 64)
+    max_leaves = cfg.get('xgb_leaf_embed', {}).get('max_leaves', 64)
 
     # ── Phase 3: train full HybridPcModel ──
     logger.info("\n=== Phase 3: HybridPcModel ===")
@@ -179,7 +203,7 @@ if __name__ == "__main__":
         tcn_dropout=model_cfg.get('dropout', 0.4),
         leaf_embed_dim=xgb_embed_cfg.get('embed_dim', 8),
         unc_out_dim=xgb_embed_cfg.get('out_dim', 64),
-        head_dims=head_cfg.get('dims', [64, 32]))
+        head_dims=head_cfg.get('dims', [64, 32]), fusion=model_cfg.get('fusion', 'film'))
     logger.info(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     criterion = torch.nn.MSELoss(reduction='none')
@@ -197,6 +221,6 @@ if __name__ == "__main__":
         model, train_loader, val_loader, criterion, val_criterion,
         optimizer, scheduler,
         num_epochs=cfg['training']['num_epochs'], device=device,
-        patience=cfg['training']['patience'], timestamp=timestamp)
+        patience=cfg['training']['patience'], timestamp=timestamp, paths=paths)
 
-    evaluate_best_model(model, val_loader, val_labels, device=device, timestamp=timestamp)
+    evaluate_best_model(model, val_loader, val_labels, device=device, timestamp=timestamp, paths=paths)

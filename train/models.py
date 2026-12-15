@@ -176,18 +176,24 @@ class GeoOnlyModel(nn.Module):
 class HybridPcModel(nn.Module):
     def __init__(self, geo_dim, n_trees, max_leaves,
                  tcn_channels=(64, 128, 256), tcn_kernel=5, tcn_dropout=0.3,
-                 leaf_embed_dim=8, unc_out_dim=64, head_dims=(128, 64)):
+                 leaf_embed_dim=8, unc_out_dim=64, head_dims=(128, 64), fusion='film'):
         super().__init__()
         self.geo_encoder = GeoTCNEncoder(geo_dim, tcn_channels, tcn_kernel, tcn_dropout)
         self.unc_encoder = XGBLeafEmbedding(n_trees, max_leaves, leaf_embed_dim, unc_out_dim)
+        if fusion != 'film':
+            raise ValueError(f'Only FiLM fusion is supported, got {fusion!r}')
         self.film = FiLM(1, self.geo_encoder.out_dim)
         fusion_in_dim = self.geo_encoder.out_dim + unc_out_dim + 1
         self.head = FusionMLP(fusion_in_dim, head_dims)
 
     def forward(self, geo_seq, leaf_indices, xgb_pred):
+        return self.forward_encoded(self.geo_encoder(geo_seq), leaf_indices, xgb_pred)
+
+    def forward_encoded(self, encoded_geo, leaf_indices, xgb_pred):
+        """Also supports cached features when the TCN is frozen in eval mode."""
         residual = xgb_pred
-        geo_feat = self.film(self.geo_encoder(geo_seq), residual)
         unc_feat = self.unc_encoder(leaf_indices, xgb_pred)
+        geo_feat = self.film(encoded_geo, residual)
         delta_residual = self.head(torch.cat([geo_feat, unc_feat, residual], dim=-1))
         return residual + delta_residual
 

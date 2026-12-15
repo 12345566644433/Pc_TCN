@@ -1,0 +1,25 @@
+{
+  "urls": [
+    "https://celestrak.org/SOCRATES/table-socrates.php?NAME=,&ORDER=MAXPROB&MAX=10",
+    "https://celestrak.org/SOCRATES/table-socrates.php?CATNR=62612,&ORDER=MAXPROB&MAX=100",
+    "https://celestrak.org/SOCRATES/table-socrates.php?CATNR=67937,&ORDER=MAXPROB&MAX=100",
+    "https://celestrak.org/NORAD/elements/gp.php?CATNR=62612&FORMAT=TLE",
+    "https://celestrak.org/NORAD/elements/gp.php?CATNR=67937&FORMAT=TLE"
+  ],
+  "output": [
+    {
+      "TCA": "2026-05-30 00:34:02.053",
+      "pc_gt": "1.000E+00",
+      "sat_1_name": "GESAT GEN1 [+]",
+      "sat_1": [
+        "1 62612U 25009D   26146.80916433  .00009347  00000+0  34278-3 0  9995",
+        "2 62612  97.4019 228.9832 0001866  80.9610 279.1840 15.28193043 75658"
+      ],
+      "sat_2_name": "STARLINK-36370 [+]",
+      "sat_2": [
+        "1 67937U 26037F   26146.92779003  .00017359  00000+0  63868-3 0  9994",
+        "2 67937  42.9979 109.1064 0000745 219.4408 140.6389 15.27587854 15301"
+      ]
+    }
+  ]
+}
