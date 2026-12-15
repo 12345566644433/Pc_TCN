@@ -28,7 +28,9 @@ def compare():
     ), patch.object(dc.requests, 'get', side_effect=fixture):
         config = dict(http_budget=16, expansion_budget=0, paths=dict(raw=tmp))
         a = old.DataCollectionPipeline(config, clock=lambda: CLOCK)
-        b = dc.DataCollectionPipeline(config, clock=lambda: CLOCK)
+        b = dc.DataCollectionPipeline(
+            dict(root=tmp, request=dict(expansion_budget=0)), clock=lambda: CLOCK
+        )
         before = a.collect('control')
         after = b.collect('pair')
         if before != after or not after:
@@ -46,7 +48,7 @@ def compare():
 
 
 def replay_live(batch):
-    """Replay an uninterrupted training batch with the recorded transport and original UTC cutoffs."""
+    """Replay an uninterrupted pool batch with the recorded transport and original UTC cutoffs."""
     batch = Path(batch)
     report = dc.read_config(batch / 'audit/report.json')
     requests = report['requests']
@@ -64,14 +66,18 @@ def replay_live(batch):
             content=(batch / 'raw' / request['sha256']).read_bytes(),
         )
 
-    frozen = dc.verified(batch.parents[1] / '.collection' / batch.name / 'history.json')
+    frozen = dc.verified(batch.parents[1] / dc.STATE_DIR / batch.name / 'history.json')
     with TemporaryDirectory() as tmp, patch('time.sleep'), patch.object(
         dc.requests, 'get', side_effect=transport
     ):
-        cfg = dict(report['settings'], root=tmp)
+        cfg = {group: {k: report['settings'][k] for k in keys} for group, keys in dc.DEFAULTS.items()}
+        cfg['root'] = tmp
         pipe = dc.DataCollectionPipeline(cfg, clock=lambda: current)
         pipe.settings['parser'] = report['settings']['parser']
-        with patch.object(dc.DataCollectionPipeline, '_history', return_value=frozen):
+        history = dc.read_anchors(batch.parents[1], frozen)
+        with patch.object(dc.DataCollectionPipeline, '_history', return_value=frozen), patch.object(
+            dc, 'read_anchors', return_value=history
+        ):
             rows = pipe.collect(batch.name)
         if rows != dc.load_batch(batch) or len(pipe.requests) != len(requests):
             raise AssertionError('selection or request count changed')

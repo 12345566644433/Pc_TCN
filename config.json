@@ -68,16 +68,31 @@
     },
     "data_collection": {
         "root": "params/socrates_v5",
-        "report_limit": 1000,
-        "max_time_ms": 1,
-        "max_distance_m": 1,
-        "max_speed_m_s": 1,
-        "min_samples_per_bin": 30,
-        "batch_size": 4,
-        "max_iterations": 8,
-        "max_results_per_query": 100,
-        "http_budget": 16,
-        "expansion_budget": 2,
-        "seed": 42
+        "discovery": {
+            "report_limit": 1000,
+            "max_iterations": 8,
+            "max_results_per_query": 100
+        },
+        "filters": {
+            "min_pc": 1e-8,
+            "min_relative_speed_km_s": 1.0,
+            "max_norad_digits": 5,
+            "dedup_tolerance_s": 60
+        },
+        "request": {
+            "http_budget": 16,
+            "expansion_budget": 2,
+            "min_interval_s": 14,
+            "max_attempts": 3
+        },
+        "quality": {
+            "max_time_ms": 1,
+            "max_distance_m": 1,
+            "max_speed_m_s": 1
+        },
+        "diversity": {
+            "enabled": true,
+            "seed": 42
+        }
     }
 }

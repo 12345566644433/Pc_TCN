@@ -1,6 +1,8 @@
 """Collect SOCRATES events and their original CelesTrak TLE lines."""
 
 import argparse
+from contextlib import contextmanager
+import math
 from collections import Counter
 import hashlib
 from datetime import datetime, timezone
@@ -21,7 +23,7 @@ import sampling as sm
 from sampling import BINS, pair
 from train.paths import checked_name, read_config
 
-MIN_RELATIVE_SPEED_KM_S = 1.0
+STATE_DIR = ".collection_v6"
 TABLE = "https://celestrak.org/SOCRATES/table-socrates.php?"
 
 
@@ -45,36 +47,6 @@ def write_json(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def publish_exclusive(src, dst):
-    # Windows rename fails if dst exists. POSIX rename would overwrite it.
-    if os.name == 'nt':
-        os.rename(src, dst)
-    else:
-        os.link(src, dst)
-
-
-def claim_holdout(marker, name):
-    """Publish an fsynced owner without replacing an existing UTC day claim."""
-    if marker.exists():
-        if marker.read_text(encoding='utf8') != name:
-            raise FileExistsError(marker)
-        return
-    fd, tmp_name = tempfile.mkstemp(dir=marker.parent, suffix='.tmp')
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, 'wb') as f:
-            f.write(name.encode('utf8'))
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            publish_exclusive(tmp, marker)
-        except FileExistsError:
-            if marker.read_text(encoding='utf8') != name:
-                raise
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def retry_delay(value):
     if not value:
         return 0
@@ -92,12 +64,6 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def split(at):
-    if at < sm.time_utc('2027-01-01'):
-        return 'train'
-    return 'validation' if at < sm.time_utc('2027-02-01') else 'test'
-
-
 def verified(path):
     obj = json.loads(path.read_bytes())
     if obj.pop('sha256', None) != digest(obj):
@@ -106,40 +72,89 @@ def verified(path):
 
 
 DEFAULTS = dict(
-    min_samples_per_bin=30,
-    batch_size=4,
-    max_iterations=8,
-    max_results_per_query=100,
-    http_budget=16,
-    expansion_budget=2,
-    seed=42,
-    report_limit=1000,
-    max_time_ms=1,
-    max_distance_m=1,
-    max_speed_m_s=1,
+    discovery=dict(report_limit=1000, max_iterations=8, max_results_per_query=100),
+    filters=dict(min_pc=1e-8, min_relative_speed_km_s=1.0, max_norad_digits=5, dedup_tolerance_s=60),
+    request=dict(http_budget=16, expansion_budget=2, min_interval_s=14, max_attempts=3),
+    quality=dict(max_time_ms=1, max_distance_m=1, max_speed_m_s=1),
+    diversity=dict(enabled=True, seed=42),
 )
 
 
+def options_for(cfg):
+    if set(cfg) - {'root', *DEFAULTS}:
+        raise ValueError('Unknown collection settings, use grouped config')
+    options = {}
+    for group, defaults in DEFAULTS.items():
+        overrides = cfg.get(group, {})
+        if not isinstance(overrides, dict) or overrides.keys() - defaults.keys():
+            raise ValueError(f'Invalid collection group {group}')
+        for key, default in defaults.items():
+            value = overrides.get(key, default)
+            if key == 'enabled':
+                valid = type(value) is bool
+            elif (
+                key in ('min_pc', 'min_relative_speed_km_s', 'min_interval_s', 'dedup_tolerance_s')
+                or group == 'quality'
+            ):
+                valid = type(value) in (float, int) and math.isfinite(value) and value >= 0
+            else:
+                valid = type(value) is int and value >= 0
+            if not valid:
+                raise ValueError(f'Invalid {group}.{key}')
+            options[key] = value
+    if not all(1 <= options[k] <= 1000 for k in ('report_limit', 'max_results_per_query')):
+        raise ValueError('Invalid report limits')
+    if not 1e-8 <= options['min_pc'] <= 1 or not 1 <= options['max_norad_digits'] <= 5:
+        raise ValueError('Invalid Pc or TLE catalog range')
+    if options['max_attempts'] < 1 or options['http_budget'] < 3:
+        raise ValueError('Need at least one attempt and budget for table, pair and closure')
+    return options
+
+
+def filter_reason(event, settings):
+    if any(len(s) > settings.get('max_norad_digits', 5) for s in pair(event)):
+        return 'norad_filtered'
+    if event['relative_speed_km_s'] < settings.get('min_relative_speed_km_s', 1):
+        return 'speed_filtered'
+    if sm.layer(event['Pc_gt']) is None or event['Pc_gt'] < settings.get('min_pc', 1e-8):
+        return 'pc_filtered'
+    if sm.time_utc(event['TCA']) <= sm.time_utc(event['received']):
+        return 'expired'
+    if not event['source']:
+        return 'invalid_source'
+    return None
+
+
+@contextmanager
+def writer_lock(directory):
+    """OS releases this lock on exit, including a killed collector."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / 'writer.lock').open('a+b') as lock:
+        lock.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 class DataCollectionPipeline:
-    def __init__(self, config, holdout=False, clock=None):
+    def __init__(self, config, clock=None):
         cfg = config.get('data_collection', config)
-        self.raw_dir = Path(
-            cfg.get('root', Path(config.get('paths', {}).get('raw', 'data')) / 'socrates_v5')
-        )
+        self.raw_dir = Path(cfg.get('root', 'params/socrates_v5'))
         self.now = clock or (lambda: datetime.now(timezone.utc))
-        options = {key: cfg.get(key, value) for key, value in DEFAULTS.items()}
-        if any(type(v) is not int or v < 0 for v in options.values()):
-            raise ValueError('Expected non-negative integer collection settings')
-        if not all(1 <= options[k] <= 1000 for k in ('report_limit', 'max_results_per_query')):
-            raise ValueError('Invalid report limits')
+        options = options_for(cfg)
         self.settings = dict(
-            version=5,
+            version=6,
             parser=so.PARSER_VERSION,
             sgp4=sgp4.__version__,
             frame='TEME',
             gravity='WGS72',
             root=str(self.raw_dir.resolve()),
-            holdout=holdout,
             **options,
         )
         self.seeds_url = TABLE + f"NAME=,&ORDER=MAXPROB&MAX={options['report_limit']}"
@@ -151,7 +166,6 @@ class DataCollectionPipeline:
         self.iteration = self.stale = 0
         self.pending, self.reserve, self.queried = [], [], []
         self.all_data, self.audit, self.history = [], [], []
-        self.quota = [0] * len(BINS)
         self.report_version = None
         self.cache = {}
         self.round_layers = []
@@ -159,39 +173,36 @@ class DataCollectionPipeline:
         self.name = ''
 
     def _save(self, error=None):
-        omit = {'raw_dir', 'now', 'checkpoint', 'frozen', 'history', 'work', 'destination'}
+        omit = {'raw_dir', 'now', 'checkpoint', 'frozen', 'history', 'work', 'destination', 'known'}
         state = {k: v for k, v in vars(self).items() if k not in omit}
         state['error'] = error
         write_json(self.checkpoint, dict(state, sha256=digest(state)))
 
-    def _check_boundary(self):
-        if self.stage == 'quarantine' or self.split != split(self.now()):
-            self.stage = 'quarantine'
-            self._save('UTC split boundary crossed')
-            raise ValueError('UTC split boundary crossed, batch quarantined')
-
     def _remaining(self):
         return self.settings['http_budget'] - len(self.requests)
 
+    def _save_interval(self):
+        write_json(self.raw_dir / STATE_DIR / 'rate.json', dict(next_request=self.next_request))
+
     def _fetch(self, url):
-        for attempt in range(3):
+        for attempt in range(self.settings['max_attempts']):
             expanding = self.stage == 'expand'
-            if self._remaining() <= int(self.stage != 'seal') or (
+            if self._remaining() <= int(self.stage != 'seal') + int(expanding) or (
                 expanding and self.stats['expansion_requests'] >= self.settings['expansion_budget']
             ):
                 raise CollectionError('budget')
             wait = self.next_request - time.time()
-            if wait > 60:
+            if wait > max(60, self.settings['min_interval_s']):
                 raise CollectionError('cooldown')
             if wait > 0:
                 time.sleep(wait)
-            self._check_boundary()
             request = dict(url=url, started=self.now().isoformat(), stage=self.stage)
             self.stats['requests'] += 1
             self.stats['expansion_requests'] += int(expanding)
             self.requests.append(request)
-            self.next_request = time.time() + 14
+            self.next_request = time.time() + self.settings['min_interval_s']
             self._save()
+            self._save_interval()
             try:
                 resp = requests.get(url, timeout=(10, 30), allow_redirects=False)
             except requests.RequestException as exc:
@@ -210,11 +221,13 @@ class DataCollectionPipeline:
                 if code == 403:
                     delay = max(delay, 7200)
                 self.next_request = max(self.next_request, time.time() + delay)
+                self._save_interval()
                 if code != 429 and not 500 <= code < 600:
                     raise CollectionError(reason)
             request['error'] = reason
             self.next_request = max(self.next_request, time.time() + 15 * 2**attempt)
-            if attempt == 2 or self.next_request - time.time() > 60:
+            self._save_interval()
+            if attempt + 1 == self.settings['max_attempts'] or self.next_request - time.time() > 60:
                 raise CollectionError(reason)
 
     def _page(self, sid=None):
@@ -238,12 +251,18 @@ class DataCollectionPipeline:
             self.stop_reason = 'report_changed'
             self._finish(False)
             return
+        if self.stage == 'initial' and digest([version, req['sha256']]) in self.frozen.get(
+            'completed', []
+        ):
+            self.stop_reason = 'unchanged_report'
+            self._finish(False)
+            return
         events = parse_page(text, sid)
         if self.stage == 'seal':
             self._finish(True)
             return
         declared = re.search(r'(\d[\d,]*)\s+records? found', text, re.I)
-        goal = limit if sid else 5000
+        goal = limit
         self.pages.append(
             dict(
                 request=len(self.requests) - 1,
@@ -254,9 +273,7 @@ class DataCollectionPipeline:
                 parsed=len(events),
                 used=min(limit, len(events)),
                 satellite=sid,
-                truncation=(
-                    'service_limit' if goal > limit else 'short_page' if len(events) < limit else None
-                ),
+                truncation=('limit_reached' if len(events) >= limit else 'short_page'),
             )
         )
         for item in events[:limit]:
@@ -268,25 +285,36 @@ class DataCollectionPipeline:
                 page=len(self.requests) - 1,
                 snapshot=f"{len(self.requests):06d}:{item['row']:06d}:{req['sha256']}",
             )
-            if any(len(s) > 5 for s in pair(event)):
-                reason = 'norad_filtered'
-            elif event['relative_speed_km_s'] < MIN_RELATIVE_SPEED_KM_S:
-                reason = 'speed_filtered'
-            elif idx is None:
-                reason = 'pc_filtered'
-            elif sm.time_utc(event['TCA']) <= sm.time_utc(req['received']):
-                reason = 'expired'
-            elif not event['source']:
-                reason = 'invalid_source'
-            else:
-                event['id'] = event['snapshot']
-                self.all_data.append(event)
-                continue
+            reason = filter_reason(event, self.settings)
+            if not reason:
+                identity, new = self.known.assign(event, insert=False)
+                if new:
+                    event['id'] = event['snapshot']
+                    self.all_data.append(event)
+                    continue
+                event['id'] = identity
+                reason = 'historical_duplicate'
             self.audit.append(dict(event, status=reason))
-        self.quota = sm.allocate(self.gaps, self.all_data, self.settings['batch_size'])
+
+    def _priority(self, events):
+        if not self.settings['enabled']:
+            return events
+        counts = Counter(e['layer'] for e in self.history)
+        frequency = Counter(s for item in self.history for s in item['ids'])
+        for url in self.cache:
+            frequency.update(url.split('CATNR=')[1].split('&')[0].split(','))
+        return sorted(
+            events,
+            key=lambda e: (
+                counts[e['layer']],
+                e['layer'],
+                sum(frequency[s] for s in pair(e)),
+                sm.fingerprint(e, self.settings['seed']),
+            ),
+        )
 
     def _seeds(self):
-        planned = sm.schedule(self.all_data, self.quota, self.history)
+        planned = self._priority(self.all_data)
         excluded = set(self.queried + self.reserve + self.pending)
         return list(dict.fromkeys(s for e in planned for s in sm.ordered(e) if s not in excluded))
 
@@ -318,7 +346,7 @@ class DataCollectionPipeline:
                 self._start_tle('exhausted')
 
     def _evaluate(self):
-        anchors = sm.Anchors(self.frozen['anchors'])
+        anchors = sm.Anchors(self.history, self.settings['dedup_tolerance_s'])
         for e in self.all_data:
             if e.get('status') in ('valid', 'duplicates'):
                 e['id'], new = anchors.assign(e)
@@ -326,24 +354,16 @@ class DataCollectionPipeline:
 
     def _next_pair(self):
         waiting = [e for e in self.all_data if 'status' not in e]
-        if self.split != 'train':
-            return min(waiting, key=lambda e: sm.fingerprint(e, self.settings['seed']), default=None)
-        counts = Counter(e['layer'] for e in self.all_data if e.get('status') == 'valid')
-        used = [dict(ids=url.split('CATNR=')[1].split('&')[0].split(',')) for url in self.cache]
-        layers = {e['layer'] for e in waiting if counts[e['layer']] < 2 * self.quota[e['layer']]}
-        unmet = {i for i in layers if counts[i] < self.quota[i]}
-        active = unmet or layers
-        if not active:
+        if not waiting:
             return None
+        ordered = self._priority(waiting)
+        if not self.settings['enabled']:
+            return ordered[0]
+        active = {e['layer'] for e in waiting}
         self.round_layers = [i for i in self.round_layers if i in active]
         if not self.round_layers:
-            self.round_layers = sorted(active, key=lambda i: (counts[i] - self.quota[i], i))
-        layer = self.round_layers[0]
-        frequency = Counter(s for item in self.history + used for s in item['ids'])
-        return min(
-            (e for e in waiting if e['layer'] == layer),
-            key=lambda e: (sum(frequency[s] for s in pair(e)), e['snapshot']),
-        )
+            self.round_layers = list(dict.fromkeys(e['layer'] for e in ordered))
+        return next(e for e in ordered if e['layer'] == self.round_layers[0])
 
     def _step(self):
         if self.stage == 'seal':
@@ -353,15 +373,14 @@ class DataCollectionPipeline:
             else:
                 self._page()
         elif self.stage == 'initial':
-            if self.split == 'train' and not min(sum(self.gaps), self.settings['batch_size']):
-                self.stop_reason = 'sufficient'
-                return self._finish(False)
             if self._remaining() <= 1:
                 self.stop_reason = 'http_budget'
                 return self._finish(False)
             self._page()
-            if self.split != 'train' or not self.settings['max_iterations'] or not self.all_data:
-                return self._start_tle('holdout' if self.split != 'train' else 'no_expansion')
+            if self.stage == 'publish':
+                return
+            if not self.settings['max_iterations'] or not self.all_data:
+                return self._start_tle('no_expansion')
             seeds = self._seeds()
             self.pending, self.reserve = seeds[:30], seeds[30:]
             self.iteration = 1
@@ -398,50 +417,37 @@ class DataCollectionPipeline:
             for e in self.all_data:
                 if 'orbit_request' in e:
                     e['status'] = 'unverified_version'
-        pool = [e for e in self.all_data if e.get('status') == 'valid']
-        choices = (
-            sm.select(pool, self.quota, self.history, self.settings['seed'])
-            if self.split == 'train'
-            else [dict(e, method='holdout') for e in pool]
-        )
-        self.selected = [e['id'] for e in choices]
-        self.methods = {e['id']: e['method'] for e in choices}
         self.stage = 'publish'
 
     def _history(self):
-        anchors, sources = [], {}
-        for path in self.checkpoint.parent.parent.glob('*/checkpoint.json'):
-            if path == self.checkpoint:
-                continue
-            state = verified(path)
-            if state['split'] != self.split:
-                continue
-            if state['stage'] == 'initial' and not state['requests'] and self.settings['holdout']:
-                day = sm.time_utc(state['started']).date()
-                owner = path.parent.parent / f'holdout-{day}.txt'
-                if owner.exists() and owner.read_text(encoding='utf8') != state['name']:
+        sources = {}
+        completed = set()
+        for phase in ('train', 'validation', 'test', 'pool'):
+            for batch in sorted((self.raw_dir / phase).glob('*')):
+                if not batch.is_dir():
                     continue
-            if (
-                state['stage'] != 'quarantine'
-                and not (self.raw_dir / self.split / path.parent.name).exists()
-            ):
-                raise ValueError(f'Resume unfinished batch {path.parent.name}')
-        for phase in ('train', 'validation', 'test'):
-            batches = []
-            for path in (self.raw_dir / phase).glob('*/audit/index.json'):
+                path = batch / 'audit/index.json'
                 index = verified(path)
-                if index['version'] != 5 or index['split'] != phase:
+                if not compatible(index, phase):
                     raise ValueError('foreign index')
                 data = path.parents[1] / 'data' / index['output']
                 if so.sha(data.read_bytes()) != index['output_sha256']:
                     raise ValueError('history changed')
-                sources[str(path)] = digest(index)
-                batches.append((index['started'], str(path), index['events']))
-            for _, _, events in sorted(batches):
-                anchors.extend(events)
-            if phase == self.split:
-                break
-        return dict(anchors=anchors, sources=sources)
+                sources[path.relative_to(self.raw_dir).as_posix()] = digest(index)
+                if phase == 'pool':
+                    report = read_config(batch / 'audit/report.json')
+                    if digest(report) != index['report_sha256']:
+                        raise ValueError('History report changed')
+                    # A budget-limited run can still make progress on this report next time.
+                    if (
+                        report['sealed']
+                        and report['settings'] == self.settings
+                        and not report['statuses'].get('pending')
+                        and report['written']
+                    ):
+                        initial = report['requests'][report['pages'][0]['request']]
+                        completed.add(digest([report['version'], initial['sha256']]))
+        return dict(sources=sources, completed=sorted(completed))
 
     def _report(self, pool):
         import numpy as np
@@ -457,15 +463,12 @@ class DataCollectionPipeline:
         for i, bounds in enumerate(BINS):
             group = [e for e in events if e['layer'] == i]
             stats = Counter(e.get('status', 'pending') for e in group)
-            written = sum(e['id'] in self.methods for e in pool if e['layer'] == i)
+            written = sum(1 for e in pool if e['layer'] == i)
             rows.append(
                 dict(
                     bounds=bounds,
                     received=len(group),
-                    quota=self.quota[i],
                     written=written,
-                    gap_before=self.gaps[i],
-                    remaining=max(0, self.gaps[i] - written),
                     candidates=sum(e['layer'] == i for e in self.all_data),
                     statuses=stats,
                 )
@@ -498,7 +501,6 @@ class DataCollectionPipeline:
         }
         return dict(
             started=self.started,
-            split=self.split,
             settings=self.settings,
             parameters=so.PARAMETERS,
             tle_line_lengths=lengths,
@@ -515,22 +517,16 @@ class DataCollectionPipeline:
             counts=self.stats,
             received=len(events),
             statuses=counts,
-            written=len(self.selected),
+            written=len(pool),
             bins=rows,
             errors=errors,
-            comparison=(
-                sm.compare(pool, self.quota, self.history, self.settings['seed'])
-                if self.split == 'train'
-                else None
-            ),
         )
 
     def _publish(self):
         pool = [e for e in self.all_data if e.get('status') == 'valid']
-        lookup = {e['id']: e for e in pool}
         output, manifest = [], {}
-        for key in self.selected:
-            e = lookup[key]
+        for e in pool:
+            key = e['id']
             req = self.requests[e['orbit_request']]
             row = so.sample(e, (self.work / 'raw' / req['sha256']).read_bytes())
             cid = so.content_id(row)
@@ -546,23 +542,18 @@ class DataCollectionPipeline:
         write_json(audit / 'report.json', report)
         write_json(audit / 'events.json', self.audit + self.all_data)
         index = dict(
-            version=5,
+            version=6,
             started=self.started,
-            split=self.split,
             output=self.output,
             output_sha256=so.sha(data),
             history_sha256=self.history_sha256,
             report_sha256=digest(report),
             audit_sha256=digest(self.audit + self.all_data),
-            events=[
-                dict(e, weight=int(e['id'] in self.methods), method=self.methods.get(e['id']))
-                for e in pool
-            ],
+            events=pool,
             manifest=manifest,
         )
         write_json(audit / 'index.json', dict(index, sha256=digest(index)))
         load_batch(self.work)
-        self._check_boundary()
         self.destination.parent.mkdir(parents=True, exist_ok=True)
         self.work.rename(self.destination)
         self.stage = 'done'
@@ -573,11 +564,24 @@ class DataCollectionPipeline:
         return output
 
     def collect(self, timestamp=None, resume=False):
-        if resume and not timestamp:
-            raise ValueError('Specify the run name to resume')
+        state_dir = self.raw_dir / STATE_DIR
+        with writer_lock(state_dir):
+            if resume and not timestamp:
+                raise ValueError('Specify the run name to resume')
+            for path in state_dir.glob('*/checkpoint.json'):
+                name = path.parent.name
+                if (self.raw_dir / 'pool' / name).exists():
+                    continue
+                if timestamp is None:
+                    timestamp, resume = name, True
+                if not resume or name != timestamp:
+                    raise ValueError(f'Resume unfinished batch {name}')
+            return self._collect(timestamp, resume)
+
+    def _collect(self, timestamp, resume):
         now = self.now()
-        self.name = checked_name(timestamp or now.strftime('%Y%m%d-%H%M%S'))
-        run = self.raw_dir / '.collection' / self.name
+        self.name = checked_name(timestamp or now.strftime('%Y%m%d-%H%M%S-%f'))
+        run = self.raw_dir / STATE_DIR / self.name
         self.checkpoint = run / 'checkpoint.json'
         self.work = run / 'staging'
         print(f'Checkpoint: {self.checkpoint}', flush=True)
@@ -592,15 +596,13 @@ class DataCollectionPipeline:
             if digest(self.frozen) != self.history_sha256:
                 raise ValueError('Frozen history mismatch')
         else:
-            self.started, self.split = now.isoformat(), split(now)
-            if self.settings['holdout'] != (self.split != 'train'):
-                raise ValueError('Wrong entry point for UTC split')
+            self.started = now.isoformat()
             if self.checkpoint.exists() or self.stage != 'initial':
                 raise FileExistsError(run)
             self.frozen = self._history()
             self.history_sha256 = digest(self.frozen)
         self.output = f'collected_tle_datas_{self.name}.json'
-        self.destination = self.raw_dir / self.split / self.name
+        self.destination = self.raw_dir / "pool" / self.name
         if self.destination.exists():
             if not resume or self.stage not in ('publish', 'done'):
                 raise FileExistsError(self.destination)
@@ -611,34 +613,25 @@ class DataCollectionPipeline:
                 or index['output'] != self.output
             ):
                 raise ValueError('batch and checkpoint mismatch')
-            return load_batch(self.destination, self.split)
+            return load_batch(self.destination, 'pool')
         if self.stage == 'done':
             raise ValueError('Missing committed batch')
-        self._check_boundary()
-        marker = run.parent / f"holdout-{sm.time_utc(self.started).date()}.txt"
         if not resume:
-            if self.settings['holdout'] and marker.exists():
-                raise FileExistsError(marker)
             for d in ('raw', 'data', 'audit'):
                 (self.work / d).mkdir(parents=True, exist_ok=True)
             write_json(run / 'history.json', dict(self.frozen, sha256=self.history_sha256))
-            self.gaps = [0] * len(BINS)
         else:
             if self._history() != self.frozen:
                 raise ValueError('History changed')
             check_raw(self.work, self.requests)
-        if self.split == 'train':
-            self.history = [e for e in self.frozen['anchors'] if e['weight']]
-            counts = Counter(e['layer'] for e in self.history)
-            self.gaps = [
-                max(0, self.settings['min_samples_per_bin'] - counts[i]) for i in range(len(BINS))
-            ]
+        interval = self.raw_dir / STATE_DIR / 'rate.json'
+        if interval.exists():
+            self.next_request = max(self.next_request, read_config(interval)['next_request'])
+        self.history = read_anchors(self.raw_dir, self.frozen)
+        self.known = sm.Anchors(self.history, self.settings['dedup_tolerance_s'])
         if not resume:
             self._save()
-        if self.settings['holdout']:
-            claim_holdout(marker, self.name)
         while self.stage != 'publish':
-            self._check_boundary()
             try:
                 self._step()
             except CollectionError as exc:
@@ -662,11 +655,36 @@ def check_raw(batch, requests):
             raise ValueError('Raw response digest mismatch')
 
 
+def read_anchors(root, frozen):
+    anchors = []
+    for source, expected in frozen['sources'].items():
+        path = Path(source)
+        if path.is_absolute() or path.drive or '..' in path.parts:
+            raise ValueError('Invalid history path')
+        index = verified(root / path)
+        if digest(index) != expected:
+            raise ValueError('History changed')
+        for e in index['events']:
+            if e.get('weight', 1):
+                anchors.append(dict(ids=e['ids'], TCA=e['TCA'], id=e['id'], layer=e['layer']))
+    return anchors
+
+
+def compatible(index, phase):
+    if index['version'] == 6:
+        return phase in (None, 'pool')
+    return (
+        index['version'] == 5
+        and index['split'] in ('train', 'validation', 'test')
+        and phase in (None, index['split'])
+    )
+
+
 def load_batch(batch, expected_split=None):
     batch = Path(batch)
     audit = batch / 'audit'
     index = verified(audit / 'index.json')
-    if index['version'] != 5 or (expected_split and index['split'] != expected_split):
+    if not compatible(index, expected_split):
         raise ValueError('unexpected collection version or split')
     report = read_config(audit / 'report.json')
     events = read_config(audit / 'events.json')
@@ -679,7 +697,11 @@ def load_batch(batch, expected_split=None):
     ids = [so.content_id(row) for row in rows]
     if len(set(ids)) != len(ids) or set(ids) != set(index['manifest']):
         raise ValueError('sample mismatch')
-    if len(rows) != report['written'] or len(rows) != sum(e['weight'] for e in index['events']):
+    if index['version'] == 6:
+        valid = [event for event in events if event.get('status') == 'valid']
+        if index['events'] != valid or len(rows) != len(valid):
+            raise ValueError('Incomplete pool batch')
+    if len(rows) != report['written'] or len(rows) != sum(e.get('weight', 1) for e in index['events']):
         raise ValueError('row count mismatch')
     if so.sha(data) != index['output_sha256']:
         # A permutation may change the file digest. Reconstruct the original order.
@@ -708,7 +730,7 @@ def verify_evidence(batch, index, report, rows):
         or reqs[min(pages)]['url'] != reqs[-1]['url']
     ):
         raise ValueError('no closure evidence')
-    by_id = {e['id']: e for e in index['events'] if e['weight']}
+    by_id = {e['id']: e for e in index['events'] if e.get('weight', 1)}
     if set(by_id) != {x['event'] for x in index['manifest'].values()}:
         raise ValueError('invalid snapshot mapping')
     for row in rows:
@@ -734,14 +756,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default='config.json')
     parser.add_argument('--resume', metavar='RUN')
-    parser.add_argument('--holdout', action='store_true', help='UTC validation/test first batch of day')
     args = parser.parse_args()
-    pipeline = DataCollectionPipeline(read_config(args.config), holdout=args.holdout)
+    pipeline = DataCollectionPipeline(read_config(args.config))
     try:
         pipeline.collect(args.resume, resume=bool(args.resume))
     except CollectionError as exc:
-        flag = '--holdout ' if args.holdout else ''
-        parser.exit(1, f'{exc}. Resume with {flag}--resume {pipeline.name}\n')
+        parser.exit(1, f'{exc}. Resume with --resume {pipeline.name}\n')
 
 
 if __name__ == '__main__':

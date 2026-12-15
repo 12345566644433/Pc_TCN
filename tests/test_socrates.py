@@ -61,7 +61,7 @@ class SourceTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.clock = CLOCK
-        self.batch = self.root / 'train' / 'ok'
+        self.batch = self.root / 'pool' / 'ok'
         for target in ('time.sleep', 'requests.get', 'builtins.print'):
             m = patch(target)
             self.addCleanup(m.stop)
@@ -70,10 +70,13 @@ class SourceTests(unittest.TestCase):
                 self.get = obj
                 obj.side_effect = fixture
 
-    def pipeline(self, holdout=False, **kwargs):
-        return dc.DataCollectionPipeline(
-            dict(root=self.root, expansion_budget=0, **kwargs), holdout, lambda: self.clock
-        )
+    def pipeline(self, **kwargs):
+        cfg = dict(root=self.root, request=dict(expansion_budget=0))
+        for group, defaults in dc.DEFAULTS.items():
+            for key in defaults.keys() & kwargs.keys():
+                cfg.setdefault(group, {})[key] = kwargs.pop(key)
+        self.assertFalse(kwargs)
+        return dc.DataCollectionPipeline(cfg, clock=lambda: self.clock)
 
     def test_reference(self):
         rows = self.pipeline().collect('ok')
@@ -84,7 +87,10 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(dc.load_batch(self.batch), rows)
         self.assertEqual(self.pipeline().collect('ok', True), rows)
         self.assertEqual(self.get.call_count, 3)
-        self.assertEqual(self.pipeline().collect('next'), [])
+        again = self.pipeline()
+        self.assertEqual(again.collect('next'), [])
+        self.assertEqual(again.stop_reason, 'unchanged_report')
+        self.assertEqual(self.get.call_count, 4)
 
     def test_wire_format(self):
         row = self.pipeline().collect('ok')[0]
@@ -248,18 +254,95 @@ class SourceTests(unittest.TestCase):
             self.get.side_effect = [response(page), response(page)]
             self.assertEqual(self.pipeline().collect(str(i)), [])
 
-    def test_holdout_boundary(self):
+    def test_calendar_independent_resume(self):
         self.get.side_effect = [response(PAGE), KeyboardInterrupt()]
         with self.assertRaises(KeyboardInterrupt):
             self.pipeline().collect('ok')
         self.clock = dc.sm.time_utc('2027-01-01')
-        with self.assertRaisesRegex(ValueError, 'quarantined'):
-            self.pipeline().collect('ok', True)
         self.get.side_effect = fixture
-        self.pipeline(True).collect('day')
-        with self.assertRaises(FileExistsError):
-            self.pipeline(True).collect('later')
-        self.assertFalse(self.batch.exists())
+        pipe = self.pipeline()
+        pipe.collect()
+        self.assertEqual(pipe.name, 'ok')
+        self.assertTrue(self.batch.exists())
+        for name in ('day', 'later'):
+            self.pipeline().collect(name)
+            self.assertTrue((self.batch.parent / name).exists())
+
+    def test_no_quota(self):
+        from sgp4.io import fix_checksum
+
+        bodies = []
+        orbits = {}
+        for i in range(6):
+            sid = str(57176 + i)
+            bodies.append(BODY.replace(b'57176', sid.encode()))
+            orbits[URL.replace('57176', sid)] = b'\n'.join(
+                fix_checksum(line.replace('57176', sid)).encode()
+                for line in LINES.decode().splitlines()
+            )
+        page = HEADER + b''.join(bodies) + b'</table>' + VERSION
+        self.get.side_effect = lambda url, **kw: response(orbits.get(url, page))
+        rows = self.pipeline().collect('ok')
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(dc.load_batch(self.batch, 'pool'), rows)
+        self.assertTrue(all(tuple(row) == so.KEYS for row in rows))
+        self.get.reset_mock()
+        page = page.replace(b'16:15', b'16:16')
+        pipe = self.pipeline(enabled=False)
+        self.assertEqual(pipe.collect('later'), [])
+        self.assertEqual(self.get.call_count, 2)
+        self.assertEqual([e['status'] for e in pipe.audit], ['historical_duplicate'] * 6)
+
+    def test_partial_report_continues(self):
+        from sgp4.io import fix_checksum
+
+        page = HEADER + BODY + BODY.replace(b'57176', b'57177') + b'</table>' + VERSION
+        alternate = b'\n'.join(
+            fix_checksum(line.replace('57176', '57177')).encode()
+            for line in LINES.decode().splitlines()
+        )
+        self.get.side_effect = [
+            response(page),
+            response(LINES),
+            response(page),
+            response(page),
+            response(alternate),
+            response(page),
+        ]
+        for name, sid in [('ok', '57176'), ('more', '57177')]:
+            rows = self.pipeline(enabled=False, http_budget=3).collect(name)
+            self.assertEqual(len(rows), 1)
+            self.assertIn(sid, rows[0]['sat_1'][0])
+        from collection_review import replay_decisions
+
+        self.assertEqual(replay_decisions(self.batch.parent / 'more')['historical_duplicate'], 1)
+
+    def test_parallel_writer(self):
+        with dc.writer_lock(self.root / dc.STATE_DIR), self.assertRaises(OSError):
+            self.pipeline().collect('ok')
+        self.get.assert_not_called()
+
+    def test_dedup_tolerance(self):
+        e = so.parse_page(PAGE.decode())[0]
+        near = dict(e, TCA=e['TCA'].replace('26.964', '27.964'))
+        for tolerance, unique in [(0, True), (1, False)]:
+            anchors = dc.sm.Anchors([], tolerance)
+            anchors.assign(e)
+            self.assertEqual(anchors.assign(near)[1], unique)
+
+    def test_configuration(self):
+        for cfg in (
+            dict(batch_size=4),
+            dict(filters=dict(min_pc=0)),
+            dict(request=dict(max_attempts=0)),
+            dict(diversity=dict(enabled=1)),
+        ):
+            with self.assertRaises(ValueError):
+                dc.DataCollectionPipeline(cfg)
+        for i, options in enumerate(
+            [dict(min_pc=0.3), dict(min_relative_speed_km_s=15), dict(max_norad_digits=4)]
+        ):
+            self.assertEqual(self.pipeline(**options).collect(str(i)), [])
 
     def test_readback(self):
         from collection_review import check_features
@@ -268,7 +351,7 @@ class SourceTests(unittest.TestCase):
         self.pipeline().collect('ok')
         cfg = dc.read_config()
         cfg['data_collection']['root'] = str(self.root)
-        self.assertEqual(len(list(verified_inputs(cfg, 'train'))), 1)
+        self.assertEqual(len(list(verified_inputs(cfg, 'pool'))), 1)
         self.assertEqual(check_features(self.batch, cfg)['shape'], [1, 85, 44])
         with self.assertRaises(ValueError):
             dc.load_batch(self.batch, 'test')
@@ -340,7 +423,7 @@ class SourceTests(unittest.TestCase):
             fix_checksum(line.replace('57176', '57177')) for line in LINES.decode().splitlines()
         ).encode()
         self.get.side_effect = [response(page), response(LINES), response(alternate), response(page)]
-        rows = self.pipeline().collect('ok')
+        rows = self.pipeline(enabled=False).collect('ok')
         self.assertEqual(len(rows), 2)
         target = next((self.batch / 'data').glob('*.json'))
         target.write_bytes(so.encode(rows[::-1]))
@@ -383,7 +466,7 @@ class SourceTests(unittest.TestCase):
         self.pipeline().collect('ok')
         page = dc.read_config(self.batch / 'audit/report.json')['pages'][0]
         self.assertEqual(
-            (page['target'], page['limit'], page['parsed'], page['used']), (5000, 1000, 1, 1)
+            (page['target'], page['limit'], page['parsed'], page['used']), (1000, 1000, 1, 1)
         )
 
     def test_budget(self):

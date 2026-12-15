@@ -13,6 +13,7 @@ from feature_generator import Feature_Generator, generate_features
 import socrates as so
 from socrates import content_id, pair_tles
 import sampling as sm
+import data_collection_pipeline as dc
 from train.paths import read_config
 
 
@@ -35,6 +36,16 @@ def replay_decisions(batch):
         pages[i] = so.parse_page(text, page['satellite'])[: page['used']]
     if report['sealed'] and so.version(raw(-1).decode('utf-8-sig')) != report['version']:
         raise ValueError('version changed before closure')
+    settings = report['settings']
+    known = None
+    if settings['version'] == 6:
+        root = batch.parents[1]
+        frozen = verified(root / dc.STATE_DIR / batch.name / 'history.json')
+        if dc.digest(frozen) != verified(batch / 'audit/index.json')['history_sha256']:
+            raise ValueError('History mismatch')
+        history = dc.read_anchors(root, frozen)
+        known = sm.Anchors(history, settings['dedup_tolerance_s'])
+        accepted = sm.Anchors(history, settings['dedup_tolerance_s'])
     seen = set()
     stats = Counter()
     for item in read_config(batch / 'audit/events.json'):
@@ -44,16 +55,12 @@ def replay_decisions(batch):
             raise ValueError('report row mismatch')
         seen.add((p, n))
         event['received'] = requests[p]['received']
-        if any(len(s) > 5 for s in sm.pair(event)):
-            expected = 'norad_filtered'
-        elif event['relative_speed_km_s'] < 1:
-            expected = 'speed_filtered'
-        elif sm.layer(event['Pc_gt']) is None:
-            expected = 'pc_filtered'
-        elif sm.time_utc(event['TCA']) <= sm.time_utc(event['received']):
-            expected = 'expired'
-        elif not event['source']:
-            expected = 'invalid_source'
+        expected = dc.filter_reason(event, settings)
+        if expected is None and known and not known.assign(event, insert=False)[1]:
+            expected = 'historical_duplicate'
+        if expected:
+            if 'orbit_request' in item:
+                raise ValueError('Filtered event retrieved')
         elif 'orbit_request' not in item:
             expected = 'pending'
         elif not report['sealed']:
@@ -75,7 +82,12 @@ def replay_decisions(batch):
                 ):
                     if item.get(key) != result.get(key):
                         raise ValueError(f'{key} changed at {p}/{n}')
-            if expected == 'valid' and item.get('status') == 'duplicates':
+            if expected == 'valid' and known:
+                identity, new = accepted.assign(event)
+                if item['id'] != identity:
+                    raise ValueError('Wrong event identity')
+                expected = 'valid' if new else 'duplicates'
+            elif expected == 'valid' and item.get('status') == 'duplicates':
                 expected = 'duplicates'
         if expected != item.get('status', 'pending'):
             raise ValueError(f'classification changed at {p}/{n}')

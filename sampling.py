@@ -1,4 +1,4 @@
-"""Deterministic, training-only SOCRATES sampling. All times are UTC."""
+"""Deterministic, SOCRATES event identities and legacy sampling. All times are UTC."""
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -35,20 +35,22 @@ def fingerprint(event, seed):
 
 class Anchors:
     """Only anchors enter the lookup, so A~B and B~C do not imply A~C."""
-    def __init__(self, history):
+    def __init__(self, history, tolerance_s=60):
+        self.tolerance = timedelta(seconds=tolerance_s)
         self.by_pair = defaultdict(list)
         for e in history:
             self.by_pair[tuple(e['ids'])].append((time_utc(e['TCA']), e['id']))
 
-    def assign(self, event):
+    def assign(self, event, *, insert=True):
         ids = tuple(ordered(event))
         tca = time_utc(event['TCA'])
         entries = self.by_pair[ids]
         nearest = min(entries, key=lambda x: (abs(x[0]-tca), x[0]), default=None)
-        if nearest and abs(nearest[0]-tca) <= timedelta(seconds=60):
+        if nearest and abs(nearest[0]-tca) <= self.tolerance:
             return nearest[1], False
         identity = f'{ids[0]}-{ids[1]}@{tca.isoformat()}'
-        entries.append((tca, identity))
+        if insert:
+            entries.append((tca, identity))
         return identity, True
 
 

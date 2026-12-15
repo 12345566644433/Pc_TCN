@@ -264,9 +264,9 @@ def model_input(row):
 
 
 def verified_inputs(cfg, split):
-    """Read committed batches of exactly one split. Never glob raw/audit JSON."""
+    """Read the production pool or a single legacy split. Never glob raw/audit JSON."""
     from data_collection_pipeline import load_batch
-    if split not in ('train', 'validation', 'test'):
+    if split not in ('train', 'validation', 'test', 'pool'):
         raise ValueError('Invalid SOCRATES split')
     root = Path(cfg['data_collection']['root']) / split
     for batch in sorted(root.iterdir()):
@@ -313,6 +313,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', default='config.json')
     parser.add_argument('--version', required=True, help='New dataset identifier')
-    parser.add_argument('--socrates-split', choices=('train','validation','test'))
+    parser.add_argument('--socrates-split', choices=('train','validation','test','pool'))
     args = parser.parse_args()
     generate(read_config(args.config), args.version, args.socrates_split)
