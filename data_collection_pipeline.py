@@ -134,7 +134,7 @@ class DataCollectionPipeline:
             raise ValueError('Invalid report limits')
         self.settings = dict(
             version=5,
-            parser=1,
+            parser=so.PARSER_VERSION,
             sgp4=sgp4.__version__,
             frame='TEME',
             gravity='WGS72',
@@ -482,6 +482,15 @@ class DataCollectionPipeline:
                     maximum=max(values),
                     worst=measured[values.index(max(values))]['snapshot'],
                 )
+        normalized = [e for e in events if 'normalization_delta' in e]
+        conversion_report = dict(
+            compared=len(normalized),
+            both_passed=sum(e['source_passed'] and e['output_passed'] for e in normalized),
+            max_abs_delta={
+                k: max((abs(e['normalization_delta'][k]) for e in normalized), default=None)
+                for k in ('time_ms', 'distance_m', 'speed_m_s')
+            },
+        )
         status_rates = {
             k: dict(count=v, denominator=len(events), fraction=v / len(events))
             for k, v in counts.items()
@@ -493,6 +502,7 @@ class DataCollectionPipeline:
             settings=self.settings,
             parameters=so.PARAMETERS,
             tle_line_lengths=lengths,
+            normalization=conversion_report,
             loss_rates=status_rates,
             pending_expansion=self.pending,
             queried=self.queried,

@@ -12,7 +12,8 @@ from lxml import html, etree
 from scipy.optimize import minimize_scalar
 from sgp4.api import Satrec, jday, WGS72
 from sgp4.earth_gravity import wgs72
-from sgp4.io import twoline2rv, verify_checksum
+from sgp4.io import fix_checksum, twoline2rv, verify_checksum
+from sgp4.exporter import export_tle
 
 import sampling as sm
 
@@ -189,21 +190,121 @@ def validate_tle(lines, sid):
     return lines
 
 
-def pair_tles(raw, ids):
+# The four angles have explicit decimal points. The implied-decimal eccentricity
+# is space-delimited. Keep the adjacent mean-motion / revolution fields fixed:
+# accepting extra digits there could silently change the revolution number.
+_ANGLE = r'(?=[ 0-9]{3}\.) *[0-9]{1,3}\.[0-9]{4,12}'
+_EXTENDED = re.compile(
+    rf'2 (?P<id>[ 0-9]{{5}}) (?P<inc>{_ANGLE}) (?P<node>{_ANGLE}) '
+    rf'(?P<ecc>[0-9]{{7,15}}) (?P<arg>{_ANGLE}) (?P<mean>{_ANGLE}) '
+    r'(?P<motion>[ 0-9][0-9]\.[0-9]{8})(?P<rev>[ 0-9]{5})(?P<check>[0-9])'
+)
+PARSER_VERSION = 2
+
+
+def _extended_orbit(first, second, sid):
+    """Validate the unmodified response before constructing a standard TLE copy."""
+    match = _EXTENDED.fullmatch(second)
+    if not match or match['id'] != first[2:7] or not match['rev'].strip().isdigit():
+        raise ValueError('ambiguous or unsupported second line')
+    checksum = sum(int(c) for c in second[:-1] if c.isdigit()) % 10
+    if checksum != int(match['check']):
+        raise ValueError('extended second line checksum mismatch')
+
+    inc, node, arg, mean = (float(match[k]) for k in ('inc', 'node', 'arg', 'mean'))
+    ecc = float('0.' + match['ecc'])
+    motion = float(match['motion'])
+    if not (
+        0 <= inc <= 180 and all(0 <= x < 360 for x in (node, arg, mean)) and 0 <= ecc < 1 and motion > 0
+    ):
+        raise ValueError('invalid extended orbital elements')
+
+    # Give the strict reader a fixed-width copy to decode line 1 (epoch, B*,
+    # derivatives). Never pass shifted columns to the accelerated parser.
+    fields = match.groupdict()
+    for name in ('inc', 'node', 'arg', 'mean'):
+        fields[name] = fields[name][:8]
+    fields['ecc'] = fields['ecc'][:7]
+    template = fix_checksum('2 {id} {inc} {node} {ecc} {arg} {mean} {motion}{rev}'.format(**fields))
+    validate_tle([first, template], sid)
+    base = Satrec.twoline2rv(first, template, WGS72)
+    full = Satrec()
+    full.sgp4init(
+        WGS72,
+        'i',
+        base.satnum,
+        (base.jdsatepoch - 2433281.5) + base.jdsatepochF,
+        base.bstar,
+        base.ndot,
+        base.nddot,
+        ecc,
+        math.radians(arg),
+        math.radians(inc),
+        math.radians(mean),
+        motion * math.pi / 720,
+        math.radians(node),
+    )
+    if full.error:
+        raise ValueError(f'SGP4 initialization error {full.error}')
+    full.revnum = int(match['rev'])
+    # Keep original line 1 (including designator and checksum). Only line 2
+    # needs rounding. Preserve the source catalog padding for small IDs.
+    exported = export_tle(full)[1]
+    if len(exported) != 69:
+        raise ValueError('unrepresentable orbital elements')
+    line = fix_checksum(second[:7] + exported[7:])
+    standard = validate_tle([first, line], sid)
+    rounded = Satrec.twoline2rv(*standard, WGS72)
+    if (
+        rounded.revnum != full.revnum
+        or abs(rounded.ecco - ecc) > 5.000001e-8
+        or abs(rounded.no_kozai - full.no_kozai) > 1e-12
+        or any(
+            abs(getattr(full, k) - getattr(rounded, k)) > math.radians(0.000050001)
+            for k in ('inclo', 'nodeo', 'argpo', 'mo')
+        )
+    ):
+        raise ValueError('TLE round-trip outside representation precision')
+    audit = dict(
+        line_length=len(second),
+        eccentricity_digits=len(match['ecc']),
+        source_eccentricity=match['ecc'],
+        output_eccentricity=line[26:33],
+    )
+    return standard, full, audit
+
+
+def _parse_pair(raw, ids, parser):
+    if parser not in (1, PARSER_VERSION):
+        raise ValueError('unknown 2LE parser')
     lines = raw.decode('ascii').splitlines()
-    if len(lines) != 4:
-        raise ValueError('expected four 2LE lines')
-    result = {}
+    if len(lines) != 4 or any(not s.isprintable() for s in lines):
+        raise ValueError('expected four printable 2LE lines')
+    result, sources, conversions = {}, {}, {}
     for p in (0, 2):
-        sid = str(int(lines[p][2:7]))
-        result[sid] = validate_tle(lines[p : p + 2], sid)
-    if set(result) != set(ids) or len(result) != 2:
+        first, second = lines[p : p + 2]
+        sid = str(int(first[2:7]))
+        if sid not in ids or sid in result:
+            raise ValueError('wrong pair')
+        if parser == 1 or len(second) <= 69:
+            result[sid] = validate_tle([first, second], sid)
+            sources[sid] = Satrec.twoline2rv(first, second, WGS72)
+        else:
+            result[sid], sources[sid], conversions[sid] = _extended_orbit(first, second, sid)
+    if set(result) != set(ids):
         raise ValueError('wrong pair')
-    return result
+    return result, sources, conversions
+
+
+def pair_tles(raw, ids):
+    return _parse_pair(raw, ids, PARSER_VERSION)[0]
 
 
 def geometry(tle, tca):
-    sats = [Satrec.twoline2rv(*lines, WGS72) for lines in tle.values()]
+    return _geometry([Satrec.twoline2rv(*lines, WGS72) for lines in tle.values()], tca)
+
+
+def _geometry(sats, tca):
     day, fr = jday(
         tca.year, tca.month, tca.day, tca.hour, tca.minute, tca.second + tca.microsecond / 1e6
     )
@@ -232,9 +333,21 @@ def geometry(tle, tca):
     return dict(dt_ms=float(best.x) * 1000, distance_km=d, speed_km_s=v, at_tca_km=state(0)[0])
 
 
+def _matches_event(g, e, settings):
+    g.update(
+        distance_error_m=(g['distance_km'] - float(e['range_text'])) * 1000,
+        speed_error_m_s=(g['speed_km_s'] - e['relative_speed_km_s']) * 1000,
+    )
+    return (
+        abs(g['dt_ms']) <= settings['max_time_ms']
+        and abs(g['distance_error_m']) <= settings['max_distance_m']
+        and abs(g['speed_error_m_s']) <= settings['max_speed_m_s']
+    )
+
+
 def assess(e, raw, received, settings):
     try:
-        tle = pair_tles(raw, sm.pair(e))
+        tle, sources, conversions = _parse_pair(raw, sm.pair(e), settings.get('parser', PARSER_VERSION))
     except (ValueError, CollectionError, ArithmeticError) as exc:
         return dict(status='format', detail=str(exc), line_lengths=[len(t) for t in raw.splitlines()])
     result = {}
@@ -254,18 +367,25 @@ def assess(e, raw, received, settings):
             ):
                 return dict(result, status='dse', dse_seconds=errors)
         result['dse_seconds'] = errors
+        if conversions:
+            result['normalization'] = conversions
+            original = _geometry(list(sources.values()), tca)
+            result['source_geometry'] = original
+            source_ok = _matches_event(original, e, settings)
+        else:
+            source_ok = True
         g = geometry(tle, tca)
-        g.update(
-            distance_error_m=(g['distance_km'] - float(e['range_text'])) * 1000,
-            speed_error_m_s=(g['speed_km_s'] - e['relative_speed_km_s']) * 1000,
-        )
         result['geometry'] = g
-        ok = (
-            abs(g['dt_ms']) <= settings['max_time_ms']
-            and abs(g['distance_error_m']) <= settings['max_distance_m']
-            and abs(g['speed_error_m_s']) <= settings['max_speed_m_s']
-        )
-        return dict(result, status='valid' if ok else 'geometry')
+        output_ok = _matches_event(g, e, settings)
+        if conversions:
+            result['normalization_delta'] = dict(
+                time_ms=g['dt_ms'] - original['dt_ms'],
+                distance_m=(g['distance_km'] - original['distance_km']) * 1000,
+                speed_m_s=(g['speed_km_s'] - original['speed_km_s']) * 1000,
+            )
+            result['source_passed'] = source_ok
+            result['output_passed'] = output_ok
+        return dict(result, status='valid' if source_ok and output_ok else 'geometry')
     except (ValueError, ArithmeticError, KeyError) as exc:
         return dict(
             result,

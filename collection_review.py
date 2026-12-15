@@ -64,6 +64,17 @@ def replay_decisions(batch):
                 raise ValueError('wrong orbit request')
             result = so.assess(event, raw(r), requests[r]['received'], report['settings'])
             expected = result['status']
+            if report['settings']['parser'] >= 2:
+                for key in (
+                    'normalization',
+                    'source_geometry',
+                    'geometry',
+                    'normalization_delta',
+                    'source_passed',
+                    'output_passed',
+                ):
+                    if item.get(key) != result.get(key):
+                        raise ValueError(f'{key} changed at {p}/{n}')
             if expected == 'valid' and item.get('status') == 'duplicates':
                 expected = 'duplicates'
         if expected != item.get('status', 'pending'):

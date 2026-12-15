@@ -70,6 +70,7 @@ def replay_live(batch):
     ):
         cfg = dict(report['settings'], root=tmp)
         pipe = dc.DataCollectionPipeline(cfg, clock=lambda: current)
+        pipe.settings['parser'] = report['settings']['parser']
         with patch.object(dc.DataCollectionPipeline, '_history', return_value=frozen):
             rows = pipe.collect(batch.name)
         if rows != dc.load_batch(batch) or len(pipe.requests) != len(requests):

@@ -28,6 +28,21 @@ CLOCK = dc.sm.time_utc('2026-12-15')
 URL = so.BASE + 'data.php?CATNR=57176,62863&FORMAT=2LE'
 
 
+def with_checksum(line):
+    return line[:-1] + str(sum(int(x) if x.isdigit() else int(x == '-') for x in line[:-1]) % 10)
+
+
+def extended_fixture():
+    # Derive higher precision from the existing fixture without adding live response data.
+    lines = LINES.decode().splitlines()
+    for i, digit in ((1, '4'), (3, '6')):
+        lines[i] = with_checksum(lines[i][:33] + digit + lines[i][33:])
+    return '\n'.join(lines).encode()
+
+
+EXTENDED = extended_fixture()
+
+
 def response(raw, status=200):
     return SimpleNamespace(status_code=status, content=raw, headers={})
 
@@ -98,7 +113,7 @@ class SourceTests(unittest.TestCase):
 
     def test_pair_format(self):
         for raw in (
-            LINES.replace(b'0010118', b'00101180'),
+            LINES.replace(b'0010118', b'00101181'),
             LINES[:-1],
             b'CSV',
             LINES + LINES,
@@ -111,6 +126,79 @@ class SourceTests(unittest.TestCase):
             so.pair_tles(b'\n'.join(lines[2:] + lines[:2]), ('57176', '62863'))['57176'],
             LINES.decode().splitlines()[:2],
         )
+
+    def test_extended_fields_and_mixed_pair(self):
+        from sgp4.io import verify_checksum
+
+        ids = ('57176', '62863')
+        for digits in ('00101180', '001011869', '001011869012'):
+            lines = LINES.decode().splitlines()
+            lines[1] = with_checksum(
+                lines[1].replace('0010118', digits).replace('97.4845', '97.484501')
+            )
+            raw = '\r\n'.join(lines).encode()
+            pair = so.pair_tles(raw, ids)
+            self.assertEqual(pair['62863'], lines[2:])
+            first, second = pair['57176']
+            self.assertEqual(first, lines[0])
+            self.assertEqual(len(second), 69)
+            self.assertEqual(second[26:33], '0010118' if digits.endswith('80') else '0010119')
+            self.assertEqual(second[63:68], lines[1][-6:-1])
+            verify_checksum(first, second)
+
+    def test_reject_ambiguous_or_corrupt_extension(self):
+        first, second, *rest = EXTENDED.decode().splitlines()
+        for line in (
+            second[:-1] + '0',
+            with_checksum(second.replace('00101184', '00101X84')),
+            with_checksum(second.replace(' 97.4845', '197.4845')),
+            with_checksum(second.replace('15.33234971', '15.332349713')),
+            with_checksum(second.replace('00101184 ', '00101184')),
+            with_checksum(second.replace('57176', '57177')),
+            with_checksum(second.replace(' 177.3821', ' 360.3821')),
+        ):
+            with self.subTest(line=line), self.assertRaises((ValueError, so.CollectionError)):
+                so.pair_tles('\n'.join([first, line, *rest]).encode(), ('57176', '62863'))
+
+    def test_extended_geometry_and_legacy_parser(self):
+        event = so.parse_page(PAGE.decode())[0]
+        event['received'] = CLOCK.isoformat()
+        cfg = self.pipeline().settings
+
+        def check(row, settings=cfg):
+            return so.assess(row, EXTENDED, event['received'], settings)
+
+        self.assertEqual(check(event, dict(cfg, parser=1))['status'], 'format')
+        result = check(event)
+        self.assertEqual(result['status'], 'valid')
+        self.assertAlmostEqual(result['source_geometry']['distance_error_m'], -0.5081, places=3)
+        self.assertAlmostEqual(result['geometry']['distance_error_m'], -0.1651, places=3)
+        self.assertEqual(result['normalization']['57176']['source_eccentricity'], '00101184')
+        # Fail if either version alone disagrees with the report.
+        for distance, original, rounded in [('0.0126', True, False), ('0.0146', False, True)]:
+            failed = check(dict(event, range_text=distance))
+            self.assertEqual(failed['status'], 'geometry')
+            self.assertEqual((failed['source_passed'], failed['output_passed']), (original, rounded))
+
+    def test_extended_batch_readback(self):
+        from collection_review import check_features
+
+        self.get.side_effect = [response(PAGE), response(EXTENDED), response(PAGE)]
+        rows = self.pipeline().collect('ok')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.get.call_count, 3)
+        self.assertEqual(
+            self.get.call_args_list[1].args[0], so.BASE + 'data.php?CATNR=57176,62863&FORMAT=2LE'
+        )
+        self.assertEqual(tuple(rows[0]), so.KEYS)
+        self.assertEqual(rows[0]['pc_gt'], '2.810E-01')
+        self.assertTrue(all(len(l) == 69 for k in ('sat_1', 'sat_2') for l in rows[0][k]))
+        self.assertEqual((self.batch / 'raw' / so.sha(EXTENDED)).read_bytes(), EXTENDED)
+        self.assertEqual(dc.load_batch(self.batch), rows)
+        self.assertEqual(check_features(self.batch, dc.read_config())['shape'], [1, 85, 44])
+        report = dc.read_config(self.batch / 'audit/report.json')
+        self.assertEqual(report['normalization']['both_passed'], 1)
+        self.assertAlmostEqual(report['normalization']['max_abs_delta']['distance_m'], 0.3430, places=3)
 
     def test_seal(self):
         self.get.side_effect = [
