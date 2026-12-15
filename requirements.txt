@@ -1,12 +1,14 @@
-pandas
-numpy  
-requests
-scipy
-scikit-learn
-matplotlib
-sgp4
-lxml
-tqdm
-torch --index-url https://download.pytorch.org/whl/cu121
-torchvision --index-url https://download.pytorch.org/whl/cu121
-torchaudio --index-url https://download.pytorch.org/whl/cu121
+# Python 3.10.19. Install torch from the desired CPU/CUDA index first (README).
+torch==2.9.0
+pandas==2.3.3
+numpy==2.2.6
+requests==2.32.5
+scipy==1.15.3
+scikit-learn==1.7.2
+xgboost==3.2.0
+matplotlib==3.10.7
+sgp4==2.25
+lxml==6.0.2
+tqdm==4.67.3
+joblib==1.5.2
+threadpoolctl==3.6.0

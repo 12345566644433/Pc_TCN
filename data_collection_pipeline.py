@@ -1,552 +1,738 @@
-import pandas as pd
+"""Collect SOCRATES events and their original CelesTrak TLE lines."""
+
+import argparse
+from collections import Counter
+import hashlib
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import os
+from pathlib import Path
+import re
+import tempfile
 import time
-import io
+
+import sgp4
+import socrates as so
+from socrates import parse_page, CollectionError
 import requests
-from collections import defaultdict
+
+import sampling as sm
+from sampling import BINS, pair
+from train.paths import checked_name, read_config
+
+MIN_RELATIVE_SPEED_KM_S = 1.0
+TABLE = "https://celestrak.org/SOCRATES/table-socrates.php?"
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, suffix='.tmp', delete=False, mode='w', encoding='utf8'
+    ) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def publish_exclusive(src, dst):
+    # Windows rename fails if dst exists. POSIX rename would overwrite it.
+    if os.name == 'nt':
+        os.rename(src, dst)
+    else:
+        os.link(src, dst)
+
+
+def claim_holdout(marker, name):
+    """Publish an fsynced owner without replacing an existing UTC day claim."""
+    if marker.exists():
+        if marker.read_text(encoding='utf8') != name:
+            raise FileExistsError(marker)
+        return
+    fd, tmp_name = tempfile.mkstemp(dir=marker.parent, suffix='.tmp')
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(name.encode('utf8'))
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            publish_exclusive(tmp, marker)
+        except FileExistsError:
+            if marker.read_text(encoding='utf8') != name:
+                raise
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def retry_delay(value):
+    if not value:
+        return 0
+    if value.isdecimal():
+        return int(value)
+    try:
+        return max(0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def digest(data):
+    if not isinstance(data, bytes):
+        data = json.dumps(data, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def split(at):
+    if at < sm.time_utc('2027-01-01'):
+        return 'train'
+    return 'validation' if at < sm.time_utc('2027-02-01') else 'test'
+
+
+def verified(path):
+    obj = json.loads(path.read_bytes())
+    if obj.pop('sha256', None) != digest(obj):
+        raise ValueError(f'Invalid digest: {path}')
+    return obj
+
+
+DEFAULTS = dict(
+    min_samples_per_bin=30,
+    batch_size=4,
+    max_iterations=8,
+    max_results_per_query=100,
+    http_budget=16,
+    expansion_budget=2,
+    seed=42,
+    report_limit=1000,
+    max_time_ms=1,
+    max_distance_m=1,
+    max_speed_m_s=1,
+)
+
 
 class DataCollectionPipeline:
-    def __init__(self, config):
-        self.prob_bins = config.get('prob_bins', [
-            (1e-10, 1e-8),
-            (1e-8, 1e-6),
-            (1e-6, 1e-5),
-            (1e-5, 1e-4),
-            (1e-4, 1e-3),
-            (1e-3, 1e-2),
-            (1e-2, 1e-0) 
-        ])
-        self.min_samples_per_bin = config.get('min_samples_per_bin', 50)
-        self.max_iterations = config.get('max_iterations', 10)
-        self.max_results_per_query = config.get('max_results_per_query', 100)
+    def __init__(self, config, holdout=False, clock=None):
+        cfg = config.get('data_collection', config)
+        self.raw_dir = Path(
+            cfg.get('root', Path(config.get('paths', {}).get('raw', 'data')) / 'socrates_v5')
+        )
+        self.now = clock or (lambda: datetime.now(timezone.utc))
+        options = {key: cfg.get(key, value) for key, value in DEFAULTS.items()}
+        if any(type(v) is not int or v < 0 for v in options.values()):
+            raise ValueError('Expected non-negative integer collection settings')
+        if not all(1 <= options[k] <= 1000 for k in ('report_limit', 'max_results_per_query')):
+            raise ValueError('Invalid report limits')
+        self.settings = dict(
+            version=5,
+            parser=1,
+            sgp4=sgp4.__version__,
+            frame='TEME',
+            gravity='WGS72',
+            root=str(self.raw_dir.resolve()),
+            holdout=holdout,
+            **options,
+        )
+        self.seeds_url = TABLE + f"NAME=,&ORDER=MAXPROB&MAX={options['report_limit']}"
+        self.checkpoint = None
+        self.stage = 'initial'
+        self.requests, self.pages, self.failures = [], [], []
+        self.stats = Counter(requests=0, expansion_requests=0)
+        self.next_request = 0
+        self.iteration = self.stale = 0
+        self.pending, self.reserve, self.queried = [], [], []
+        self.all_data, self.audit, self.history = [], [], []
+        self.quota = [0] * len(BINS)
+        self.report_version = None
+        self.cache = {}
+        self.round_layers = []
+        self.stop_reason = ''
+        self.name = ''
 
-        tle_filter = config.get('tle_filter', {})
-        self.tle_filter_enabled = tle_filter.get('enabled', False)
-        self.tle_filter_pc_low  = float(tle_filter.get('pc_low',  1e-6))
-        self.tle_filter_pc_high = float(tle_filter.get('pc_high', 1e-4))
+    def _save(self, error=None):
+        omit = {'raw_dir', 'now', 'checkpoint', 'frozen', 'history', 'work', 'destination'}
+        state = {k: v for k, v in vars(self).items() if k not in omit}
+        state['error'] = error
+        write_json(self.checkpoint, dict(state, sha256=digest(state)))
 
-        self._min_request_interval = 14.0
-        self._last_request_time = 0.0
-        self._ban_until = 0.0          # epoch time until which we are banned (403)
-        
-        # Data storage
-        self.all_data = []  
-        self.seed_pool = set()  
-        self.queried_satellites = set()  
-        self.tle_cache = {} 
-        
-    def _rate_limit_wait(self):
-        elapsed = time.time() - self._last_request_time
-        if elapsed < self._min_request_interval:
-            wait = self._min_request_interval - elapsed
-            print(f"  [Rate limit] Waiting {wait:.1f}s...")
-            time.sleep(wait)
-        self._last_request_time = time.time()
+    def _check_boundary(self):
+        if self.stage == 'quarantine' or self.split != split(self.now()):
+            self.stage = 'quarantine'
+            self._save('UTC split boundary crossed')
+            raise ValueError('UTC split boundary crossed, batch quarantined')
 
-    def _wait_if_banned(self):
-        remaining = self._ban_until - time.time()
-        if remaining > 0:
-            print(f"  [Ban active] Waiting {remaining / 3600:.2f}h for ban to expire...")
-            time.sleep(remaining)
+    def _remaining(self):
+        return self.settings['http_budget'] - len(self.requests)
 
-    def _handle_403(self):
-        now = time.time()
-        if now < self._ban_until:
-            # Already slept for this ban window — skip immediately
-            print("  [403 Forbidden] Still within ban window, skipping request.")
-            return False
-        # New ban: sleep 2 hours once
-        self._ban_until = now + 7200
-        print(f"  [403 Forbidden] CelesTrak ban detected. Sleeping 2h...")
-        time.sleep(7200)
-        return True
-
-    def _get_with_retry(self, url):
-        self._wait_if_banned()
-        try:
-            resp = requests.get(url, timeout=30)
-            if resp.status_code == 403:
-                retried = self._handle_403()
-                if not retried:
-                    return None
-                # Retry once after sleeping
-                resp = requests.get(url, timeout=30)
-                if resp.status_code == 403:
-                    print(f"  [403] Still forbidden after sleep, skipping: {url}")
-                    return None
-            resp.raise_for_status()
-            return resp
-        except requests.exceptions.RequestException as e:
-            print(f"  Request error: {e}")
-            return None
-
-    def get_bin_for_probability(self, pc):
-        pc = float(pc)
-        for bin_range in self.prob_bins:
-            if bin_range[0] <= pc < bin_range[1]:
-                return bin_range
-        return None
-    
-    def analyze_distribution(self):
-        distribution = defaultdict(list)
-        
-        for item in self.all_data:
-            pc = float(item.get('Pc_gt', 0))
-            bin_range = self.get_bin_for_probability(pc)
-            if bin_range:
-                distribution[bin_range].append(item)
-        
-        return distribution
-    
-    def identify_insufficient_bins(self, distribution):
-        insufficient = []
-        
-        for bin_range in self.prob_bins:
-            current_count = len(distribution.get(bin_range, []))
-            if current_count < self.min_samples_per_bin:
-                gap = self.min_samples_per_bin - current_count
-                insufficient.append({
-                    'bin': bin_range,
-                    'current': current_count,
-                    'gap': gap,
-                    'data': distribution.get(bin_range, [])
-                })
-        
-        return insufficient
-    
-    def extract_seed_satellites(self, bin_data, strategy='all'):
-        satellite_ids = set()
-        
-        for item in bin_data:
-            sat1 = item.get('norad_id_1')
-            sat2 = item.get('norad_id_2')
-            
-            if sat1 and sat1 not in self.queried_satellites:
-                satellite_ids.add(sat1)
-            if sat2 and sat2 not in self.queried_satellites:
-                satellite_ids.add(sat2)
-        
-        if strategy == 'high_frequency':
-            # Count satellite occurrence frequency
-            freq = defaultdict(int)
-            for sat_id in satellite_ids:
-                for item in bin_data:
-                    if sat_id in [item.get('norad_id_1'), item.get('norad_id_2')]:
-                        freq[sat_id] += 1
-            
-            # Select top N most frequent satellites
-            sorted_sats = sorted(freq.items(), key=lambda x: x[1], reverse=True)
-            satellite_ids = set([sat for sat, _ in sorted_sats[:10]])
-        
-        return satellite_ids
-    
-    def query_satellite(self, norad_id, max_results=100):
-        url = f"https://celestrak.org/SOCRATES/table-socrates.php?CATNR={norad_id},&ORDER=MAXPROB&MAX={max_results}"
-        
-        try:
-            print(f"Querying satellite {norad_id}...", end='')
-            resp = self._get_with_retry(url)
-            if resp is None:
-                print(" ✗ Failed")
-                return []
-            tables = pd.read_html(io.StringIO(resp.text))
-            
-            if tables and len(tables) > 3:
-                df = tables[3].values
-                result, _ = self.parse_celestrak_data(df)
-                print(f" Retrieved {len(result)} events")
-                return result
-            else:
-                print(" ✗ No data")
-                return []
-                
-        except Exception as e:
-            print(f" Failed: {e}")
-            return []
-    
-    def parse_celestrak_data(self, df):
-        if df is None or len(df) == 0:
-            return [], []
-        
-        n = df.shape[0]
-        pair_count = (n + 1) // 2
-        result = [{} for _ in range(pair_count)]
-        sat_ids = []
-        
-        def safe_get(r, i):
+    def _fetch(self, url):
+        for attempt in range(3):
+            expanding = self.stage == 'expand'
+            if self._remaining() <= int(self.stage != 'seal') or (
+                expanding and self.stats['expansion_requests'] >= self.settings['expansion_budget']
+            ):
+                raise CollectionError('budget')
+            wait = self.next_request - time.time()
+            if wait > 60:
+                raise CollectionError('cooldown')
+            if wait > 0:
+                time.sleep(wait)
+            self._check_boundary()
+            request = dict(url=url, started=self.now().isoformat(), stage=self.stage)
+            self.stats['requests'] += 1
+            self.stats['expansion_requests'] += int(expanding)
+            self.requests.append(request)
+            self.next_request = time.time() + 14
+            self._save()
             try:
-                return r[i]
-            except:
-                return None
-        
-        for index, row in enumerate(df):
-            norad_id = safe_get(row, 1)
-            sat_name = safe_get(row, 2)
-            if isinstance(norad_id, int):
-                norad_id = str(norad_id)
-            if not norad_id or len(str(norad_id)) > 5:
-                continue
-            
-            if norad_id not in sat_ids:
-                sat_ids.append(norad_id)
-            
-            tca = safe_get(row, 4)
-            num_index = index // 2
-            
-            if index % 2 != 0:
-                Pc_gt = safe_get(row, 5)
-                result[num_index].update({
-                    "norad_id_2": norad_id,
-                    "sat_name_2": sat_name,
-                    "TCA": tca,
-                    "Pc_gt": Pc_gt
-                })
+                resp = requests.get(url, timeout=(10, 30), allow_redirects=False)
+            except requests.RequestException as exc:
+                reason = type(exc).__name__
             else:
-                result[num_index].update({
-                    "norad_id_1": norad_id,
-                    "sat_name_1": sat_name
-                })
-        
-        return result, sat_ids
-    
-    def initialize_seed_pool(self):
-        print("\n" + "="*60)
-        print("Initializing Seed Pool")
-        print("="*60)
-        
-        # Get Top10 high-risk satellites
-        url = "https://celestrak.org/SOCRATES/table-socrates.php?NAME=,&ORDER=MAXPROB&MAX=10"
+                code = resp.status_code
+                raw = resp.content
+                key = so.sha(raw)
+                request.update(status=code, received=self.now().isoformat(), sha256=key)
+                path = self.work / 'raw' / key
+                path.write_bytes(raw)
+                if code == 200 or (code == 404 and self.stage == 'tle'):
+                    return raw
+                reason = f'HTTP {code}'
+                delay = retry_delay(resp.headers.get('Retry-After'))
+                if code == 403:
+                    delay = max(delay, 7200)
+                self.next_request = max(self.next_request, time.time() + delay)
+                if code != 429 and not 500 <= code < 600:
+                    raise CollectionError(reason)
+            request['error'] = reason
+            self.next_request = max(self.next_request, time.time() + 15 * 2**attempt)
+            if attempt == 2 or self.next_request - time.time() > 60:
+                raise CollectionError(reason)
+
+    def _page(self, sid=None):
+        limit = self.settings['max_results_per_query' if sid else 'report_limit']
+        url = TABLE + f'CATNR={sid},&ORDER=MAXPROB&MAX={limit}' if sid else self.seeds_url
         try:
-            resp = self._get_with_retry(url)
-            if resp:
-                tables = pd.read_html(io.StringIO(resp.text))
-                if tables and len(tables) > 3:
-                    df = tables[3].values
-                    
-                    initial_data, sat_ids = self.parse_celestrak_data(df)
-                    
-                    self.all_data.extend(initial_data)
-                    self.seed_pool.update(sat_ids)
-                    
-                    print(f"Initial seed pool: {len(self.seed_pool)} satellites")
-                    print(f"Initial data: {len(initial_data)} events")
-                
-        except Exception as e:
-            print(f"Initialization failed: {e}")
-    
-    def expand_from_seeds(self, seed_ids):
-        new_data = []
-        
-        for sat_id in seed_ids:
-            if sat_id in self.queried_satellites:
-                continue
-            
-            data = self.query_satellite(sat_id, self.max_results_per_query)
-            new_data.extend(data)
-            self.queried_satellites.add(sat_id)
-            
-            # Extract new satellite IDs and add to seed pool
-            for item in data:
-                for key in ['norad_id_1', 'norad_id_2']:
-                    new_sat = item.get(key)
-                    if new_sat:
-                        self.seed_pool.add(new_sat)
-        
-        return new_data
-    
-    def print_distribution(self, distribution):
-        print("\nCurrent Data Distribution:")
-        print("-" * 70)
-        print(f"{'Probability Range':<35} {'Count':<10} {'Status':<15}")
-        print("-" * 70)
-        
-        total = 0
-        for bin_range in self.prob_bins:
-            count = len(distribution.get(bin_range, []))
-            total += count
-            status = "Sufficient" if count >= self.min_samples_per_bin else f"Need {self.min_samples_per_bin - count}"
-            print(f"[{bin_range[0]:.2e}, {bin_range[1]:.2e})"
-                  f"{'':<15} {count:<10} {status}")
-        
-        print("-" * 70)
-        print(f"Total: {total} records | Queried satellites: {len(self.queried_satellites)}")
-        print("-" * 70)
-    
-    def deduplicate(self):
-        seen = set()
-        unique_data = []
-        
-        for item in self.all_data:
-            key = (
-                item.get('norad_id_1'),
-                item.get('norad_id_2'),
-                item.get('TCA')
+            text = self._fetch(url).decode('utf-8-sig')
+        except UnicodeDecodeError as exc:
+            raise CollectionError('invalid page encoding') from exc
+        req = self.requests[-1]
+        try:
+            version = so.version(text)
+        except CollectionError:
+            self.stop_reason = 'version_unknown'
+            self._finish(False)
+            return
+        req['version'] = version
+        if self.report_version is None:
+            self.report_version = version
+        if version != self.report_version:
+            self.stop_reason = 'report_changed'
+            self._finish(False)
+            return
+        events = parse_page(text, sid)
+        if self.stage == 'seal':
+            self._finish(True)
+            return
+        declared = re.search(r'(\d[\d,]*)\s+records? found', text, re.I)
+        goal = limit if sid else 5000
+        self.pages.append(
+            dict(
+                request=len(self.requests) - 1,
+                order='MAXPROB',
+                target=goal,
+                limit=limit,
+                declared=int(declared[1].replace(',', '')) if declared else None,
+                parsed=len(events),
+                used=min(limit, len(events)),
+                satellite=sid,
+                truncation=(
+                    'service_limit' if goal > limit else 'short_page' if len(events) < limit else None
+                ),
             )
-            
-            if key not in seen:
-                seen.add(key)
-                unique_data.append(item)
-        
-        removed = len(self.all_data) - len(unique_data)
-        if removed > 0:
-            print(f"  Deduplication: Removed {removed} duplicate records")
-        
-        self.all_data = unique_data
-
-    def fetch_tle(self, norad_id):
-        enable_rate_limit_wait = False
-        norad_id = str(norad_id).strip()
-        if norad_id in self.tle_cache:
-            return self.tle_cache[norad_id]
-
-        url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=TLE"
-        max_retries = 5
-        for attempt in range(max_retries):
-            try:  
-                if enable_rate_limit_wait:
-                    self._rate_limit_wait()
-                self._wait_if_banned()
-                resp = requests.get(url, timeout=15)
-
-                if resp.status_code == 403:
-                    retried = self._handle_403()
-                    if not retried:
-                        self.tle_cache[norad_id] = None
-                        return None
-                    continue
-
-                resp.raise_for_status()
-                lines = [l for l in resp.text.strip().splitlines() if l.strip()]
-                if len(lines) >= 2:
-                    tle_lines = [l for l in lines if l.startswith('1 ') or l.startswith('2 ')]
-                    if len(tle_lines) >= 2:
-                        result = [tle_lines[0], tle_lines[1]]
-                        self.tle_cache[norad_id] = result
-                        return result
-                self.tle_cache[norad_id] = None
-                return None
-
-            except (requests.exceptions.ConnectionError,
-                    requests.exceptions.Timeout) as e:
-                enable_rate_limit_wait = True
-                wait_time = 30 * (attempt + 1)
-                if attempt < max_retries - 1:
-                    print(f"  Timeout for {norad_id}, retrying in {wait_time}s...")
-                    time.sleep(wait_time)
-                else:
-                    print(f"  Failed TLE for {norad_id} after {max_retries} attempts: {e}")
-                    self.tle_cache[norad_id] = None
-                    return None
-
-            except Exception as e:
-                enable_rate_limit_wait = True
-                print(f"  Failed to fetch TLE for {norad_id}: {e}")
-                self.tle_cache[norad_id] = None
-                return None
-
-        self.tle_cache[norad_id] = None
-        return None
-
-    def fetch_all_tles(self):
-        sat_ids = set()
-        skipped_events = 0
-        for item in self.all_data:
-            if self.tle_filter_enabled:
-                try:
-                    pc_val = float(item.get('Pc_gt', 0) or 0)
-                except (ValueError, TypeError):
-                    pc_val = 0.0
-                if not (pc_val < self.tle_filter_pc_low or pc_val > self.tle_filter_pc_high):
-                    skipped_events += 1
-                    continue
-            sat_ids.add(str(item.get('norad_id_1', '')).strip())
-            sat_ids.add(str(item.get('norad_id_2', '')).strip())
-        sat_ids.discard('')
-        if self.tle_filter_enabled and skipped_events:
-            print(f"  [TLE filter] Skipped {skipped_events} events with "
-                  f"Pc in [{self.tle_filter_pc_low:.0e}, {self.tle_filter_pc_high:.0e}]")
-
-        to_fetch = [sid for sid in sat_ids if sid not in self.tle_cache]
-        print(f"\nFetching TLE data for {len(to_fetch)} satellites "
-              f"({len(sat_ids) - len(to_fetch)} already cached)...")
-
-        for i, sid in enumerate(to_fetch, 1):
-            if i % 20 == 0 or i == len(to_fetch):
-                success_so_far = sum(1 for v in self.tle_cache.values() if v is not None)
-                print(f"  Progress: {i}/{len(to_fetch)} (success: {success_so_far})")
-            self.fetch_tle(sid)
-
-        success = sum(1 for v in self.tle_cache.values() if v is not None)
-        print(f"  TLE cache: {success} satellites with data, "
-              f"{len(self.tle_cache) - success} failed")
-
-    def format_output(self):
-        output = []
-        skipped = 0
-        filtered_by_pc = 0
-
-        for item in self.all_data:
-            # Apply Pc range filter before any TLE lookup
-            if self.tle_filter_enabled:
-                try:
-                    pc_val = float(item.get('Pc_gt', 0) or 0)
-                except (ValueError, TypeError):
-                    pc_val = 0.0
-                if not (pc_val < self.tle_filter_pc_low or pc_val > self.tle_filter_pc_high):
-                    filtered_by_pc += 1
-                    continue
-
-            norad_1 = str(item.get('norad_id_1', '')).strip()
-            norad_2 = str(item.get('norad_id_2', '')).strip()
-            tle_1 = self.tle_cache.get(norad_1)
-            tle_2 = self.tle_cache.get(norad_2)
-
-            if tle_1 is None or tle_2 is None:
-                skipped += 1
+        )
+        for item in events[:limit]:
+            idx = sm.layer(item['Pc_gt'])
+            event = dict(
+                item,
+                layer=idx,
+                received=req['received'],
+                page=len(self.requests) - 1,
+                snapshot=f"{len(self.requests):06d}:{item['row']:06d}:{req['sha256']}",
+            )
+            if any(len(s) > 5 for s in pair(event)):
+                reason = 'norad_filtered'
+            elif event['relative_speed_km_s'] < MIN_RELATIVE_SPEED_KM_S:
+                reason = 'speed_filtered'
+            elif idx is None:
+                reason = 'pc_filtered'
+            elif sm.time_utc(event['TCA']) <= sm.time_utc(req['received']):
+                reason = 'expired'
+            elif not event['source']:
+                reason = 'invalid_source'
+            else:
+                event['id'] = event['snapshot']
+                self.all_data.append(event)
                 continue
-            pc = item.get('Pc_gt', 0)
-            try:
-                pc_str = f"{float(pc):.3E}"
-            except (ValueError, TypeError):
-                pc_str = str(pc)
+            self.audit.append(dict(event, status=reason))
+        self.quota = sm.allocate(self.gaps, self.all_data, self.settings['batch_size'])
 
-            output.append({
-                "TCA": item.get('TCA', ''),
-                "pc_gt": pc_str,
-                "sat_1_name": item.get('sat_name_1', ''),
-                "sat_1": tle_1,
-                "sat_2_name": item.get('sat_name_2', ''),
-                "sat_2": tle_2
-            })
+    def _seeds(self):
+        planned = sm.schedule(self.all_data, self.quota, self.history)
+        excluded = set(self.queried + self.reserve + self.pending)
+        return list(dict.fromkeys(s for e in planned for s in sm.ordered(e) if s not in excluded))
 
-        if filtered_by_pc:
-            print(f"  [TLE filter] Removed {filtered_by_pc} events with "
-                  f"Pc in [{self.tle_filter_pc_low:.0e}, {self.tle_filter_pc_high:.0e}]")
-        if skipped:
-            print(f"  Skipped {skipped} events due to missing TLE data")
-        print(f"  Final output: {len(output)} events with TLE data")
-        return output
-    
-    def save_results(self, timestamp=None):
-        self.fetch_all_tles()
-        formatted = self.format_output()
-        path = f"data/collected_tle_datas_{timestamp}.json"
-        with open(path, "w") as f:
-            json.dump(formatted, f, indent=4)
-        print(f"  Checkpoint saved: {path} ({len(formatted)} events)")
-        return formatted
+    def _start_tle(self, reason):
+        self.stop_reason = reason
+        self.stage = 'tle'
 
-    def collect(self):
-        print("\n" + "="*60)
-        print("Starting Smart Adaptive Data Collection")
-        print("="*60)
+    def _expand(self):
+        if (
+            self.stats['expansion_requests'] >= self.settings['expansion_budget']
+            or self._remaining() <= 2
+        ):
+            self._start_tle('expansion_budget')
+        elif self.pending:
+            self._page(self.pending[0])
+            self.queried.append(self.pending.pop(0))
+        elif self.iteration >= self.settings['max_iterations']:
+            self._start_tle('max_iterations')
+        else:
+            self.stale = self.stale + 1 if len(self.all_data) - self.round_start < 10 else 0
+            self.pending = self._seeds()
+            if len(self.pending) < 10 or self.stale >= 2:
+                self.pending.extend(self.reserve[:20])
+                del self.reserve[:20]
+            if self.pending:
+                self.iteration += 1
+                self.round_start = len(self.all_data)
+            else:
+                self._start_tle('exhausted')
 
-        self.initialize_seed_pool()
+    def _evaluate(self):
+        anchors = sm.Anchors(self.frozen['anchors'])
+        for e in self.all_data:
+            if e.get('status') in ('valid', 'duplicates'):
+                e['id'], new = anchors.assign(e)
+                e['status'] = 'valid' if new else 'duplicates'
 
-        print(f"\nExpanding initial seed pool...")
-        initial_expansion = self.expand_from_seeds(list(self.seed_pool))
-        self.all_data.extend(initial_expansion)
-        self.deduplicate()
-        timestamp = time.strftime("%Y%m%d-%H%M%S")
-        for iteration in range(1, self.max_iterations + 1):
-            print(f"\n{'='*60}")
-            print(f"Iteration {iteration}")
-            print(f"{'='*60}")
-            
-            # Analyze distribution
-            distribution = self.analyze_distribution()
-            self.print_distribution(distribution)
-            
-            # Identify insufficient bins
-            insufficient = self.identify_insufficient_bins(distribution)
-            
-            if not insufficient:
-                print("\n All bins have sufficient data!")
+    def _next_pair(self):
+        waiting = [e for e in self.all_data if 'status' not in e]
+        if self.split != 'train':
+            return min(waiting, key=lambda e: sm.fingerprint(e, self.settings['seed']), default=None)
+        counts = Counter(e['layer'] for e in self.all_data if e.get('status') == 'valid')
+        used = [dict(ids=url.split('CATNR=')[1].split('&')[0].split(',')) for url in self.cache]
+        layers = {e['layer'] for e in waiting if counts[e['layer']] < 2 * self.quota[e['layer']]}
+        unmet = {i for i in layers if counts[i] < self.quota[i]}
+        active = unmet or layers
+        if not active:
+            return None
+        self.round_layers = [i for i in self.round_layers if i in active]
+        if not self.round_layers:
+            self.round_layers = sorted(active, key=lambda i: (counts[i] - self.quota[i], i))
+        layer = self.round_layers[0]
+        frequency = Counter(s for item in self.history + used for s in item['ids'])
+        return min(
+            (e for e in waiting if e['layer'] == layer),
+            key=lambda e: (sum(frequency[s] for s in pair(e)), e['snapshot']),
+        )
+
+    def _step(self):
+        if self.stage == 'seal':
+            if not self._remaining():
+                self.stop_reason = 'unsealed'
+                self._finish(False)
+            else:
+                self._page()
+        elif self.stage == 'initial':
+            if self.split == 'train' and not min(sum(self.gaps), self.settings['batch_size']):
+                self.stop_reason = 'sufficient'
+                return self._finish(False)
+            if self._remaining() <= 1:
+                self.stop_reason = 'http_budget'
+                return self._finish(False)
+            self._page()
+            if self.split != 'train' or not self.settings['max_iterations'] or not self.all_data:
+                return self._start_tle('holdout' if self.split != 'train' else 'no_expansion')
+            seeds = self._seeds()
+            self.pending, self.reserve = seeds[:30], seeds[30:]
+            self.iteration = 1
+            self.round_start = len(self.all_data)
+            self.stage = 'expand'
+        elif self.stage == 'expand':
+            self._expand()
+        elif self.stage == 'tle':
+            e = self._next_pair()
+            if not e or self._remaining() <= 1:
+                self.stop_reason = 'http_budget' if e else 'schedule_complete'
+                self.stage = 'seal'
+                return
+            url = e['source']
+            if url != so.BASE + 'data.php?CATNR=' + ','.join(pair(e)) + '&FORMAT=2LE':
+                raise ValueError('noncanonical source link')
+            raw = self._fetch(url)
+            index = len(self.requests) - 1
+            if self.round_layers:
+                self.round_layers.pop(0)
+            self.cache[url] = index
+            for item in self.all_data:
+                if item['source'] == url:
+                    item['orbit_request'] = index
+                    item.update(so.assess(item, raw, self.requests[index]['received'], self.settings))
+            self._evaluate()
+            print(f"{index+1} {url} {e['status']}", flush=True)
+        else:
+            raise ValueError(self.stage)
+
+    def _finish(self, sealed):
+        self.sealed = sealed
+        if not sealed:
+            for e in self.all_data:
+                if 'orbit_request' in e:
+                    e['status'] = 'unverified_version'
+        pool = [e for e in self.all_data if e.get('status') == 'valid']
+        choices = (
+            sm.select(pool, self.quota, self.history, self.settings['seed'])
+            if self.split == 'train'
+            else [dict(e, method='holdout') for e in pool]
+        )
+        self.selected = [e['id'] for e in choices]
+        self.methods = {e['id']: e['method'] for e in choices}
+        self.stage = 'publish'
+
+    def _history(self):
+        anchors, sources = [], {}
+        for path in self.checkpoint.parent.parent.glob('*/checkpoint.json'):
+            if path == self.checkpoint:
+                continue
+            state = verified(path)
+            if state['split'] != self.split:
+                continue
+            if state['stage'] == 'initial' and not state['requests'] and self.settings['holdout']:
+                day = sm.time_utc(state['started']).date()
+                owner = path.parent.parent / f'holdout-{day}.txt'
+                if owner.exists() and owner.read_text(encoding='utf8') != state['name']:
+                    continue
+            if (
+                state['stage'] != 'quarantine'
+                and not (self.raw_dir / self.split / path.parent.name).exists()
+            ):
+                raise ValueError(f'Resume unfinished batch {path.parent.name}')
+        for phase in ('train', 'validation', 'test'):
+            batches = []
+            for path in (self.raw_dir / phase).glob('*/audit/index.json'):
+                index = verified(path)
+                if index['version'] != 5 or index['split'] != phase:
+                    raise ValueError('foreign index')
+                data = path.parents[1] / 'data' / index['output']
+                if so.sha(data.read_bytes()) != index['output_sha256']:
+                    raise ValueError('history changed')
+                sources[str(path)] = digest(index)
+                batches.append((index['started'], str(path), index['events']))
+            for _, _, events in sorted(batches):
+                anchors.extend(events)
+            if phase == self.split:
                 break
-            
-            print(f"\nFound {len(insufficient)} bins that need supplementation")
-            
-            # Collect new seeds for each insufficient bin
-            new_seeds = set()
-            for bin_info in insufficient:
-                bin_range = bin_info['bin']
-                bin_data = bin_info['data']
-                gap = bin_info['gap']
-                
-                print(f"\nBin [{bin_range[0]:.2e}, {bin_range[1]:.2e}): "
-                      f"Need {gap} records")
-                
-                # Extract new seeds from this bin
-                seeds = self.extract_seed_satellites(bin_data, strategy='all')
-                new_seeds.update(seeds)
-                print(f"  Extracted {len(seeds)} new seed satellites")
-            
-            if not new_seeds:
-                print("\n Cannot extract more seeds, trying unqueried seed pool...")
-                # Use unqueried satellites from seed pool
-                unqueried = self.seed_pool - self.queried_satellites
-                if unqueried:
-                    new_seeds = set(list(unqueried)[:20])  
+        return dict(anchors=anchors, sources=sources)
+
+    def _report(self, pool):
+        import numpy as np
+
+        events = self.audit + self.all_data
+        counts = Counter(e.get('status', 'pending') for e in events)
+        lengths = Counter()
+        for req in self.requests:
+            if req['stage'] == 'tle' and req.get('status') == 200:
+                raw = (self.work / 'raw' / req['sha256']).read_bytes()
+                lengths.update(str(len(line)) for line in raw.splitlines())
+        rows = []
+        for i, bounds in enumerate(BINS):
+            group = [e for e in events if e['layer'] == i]
+            stats = Counter(e.get('status', 'pending') for e in group)
+            written = sum(e['id'] in self.methods for e in pool if e['layer'] == i)
+            rows.append(
+                dict(
+                    bounds=bounds,
+                    received=len(group),
+                    quota=self.quota[i],
+                    written=written,
+                    gap_before=self.gaps[i],
+                    remaining=max(0, self.gaps[i] - written),
+                    candidates=sum(e['layer'] == i for e in self.all_data),
+                    statuses=stats,
+                )
+            )
+        errors = {}
+        measured = [e for e in events if 'geometry' in e]
+        for field in ('dt_ms', 'distance_error_m', 'speed_error_m_s'):
+            if measured:
+                values = [abs(e['geometry'][field]) for e in measured]
+                errors[field] = dict(
+                    n=len(values),
+                    median=float(np.median(values)),
+                    p95=float(np.percentile(values, 95)),
+                    maximum=max(values),
+                    worst=measured[values.index(max(values))]['snapshot'],
+                )
+        status_rates = {
+            k: dict(count=v, denominator=len(events), fraction=v / len(events))
+            for k, v in counts.items()
+            if k not in ('valid', 'pending')
+        }
+        return dict(
+            started=self.started,
+            split=self.split,
+            settings=self.settings,
+            parameters=so.PARAMETERS,
+            tle_line_lengths=lengths,
+            loss_rates=status_rates,
+            pending_expansion=self.pending,
+            queried=self.queried,
+            pages=self.pages,
+            requests=self.requests,
+            sealed=self.sealed,
+            failures=self.failures,
+            version=self.report_version,
+            stop_reason=self.stop_reason,
+            counts=self.stats,
+            received=len(events),
+            statuses=counts,
+            written=len(self.selected),
+            bins=rows,
+            errors=errors,
+            comparison=(
+                sm.compare(pool, self.quota, self.history, self.settings['seed'])
+                if self.split == 'train'
+                else None
+            ),
+        )
+
+    def _publish(self):
+        pool = [e for e in self.all_data if e.get('status') == 'valid']
+        lookup = {e['id']: e for e in pool}
+        output, manifest = [], {}
+        for key in self.selected:
+            e = lookup[key]
+            req = self.requests[e['orbit_request']]
+            row = so.sample(e, (self.work / 'raw' / req['sha256']).read_bytes())
+            cid = so.content_id(row)
+            snapshot = digest([e['snapshot'], req['sha256'], e['TCA'], e['raw_pc']])
+            if cid in manifest:
+                raise ValueError('ambiguous sample')
+            manifest[cid] = dict(snapshot=snapshot, event=key)
+            output.append(row)
+        data = so.encode(output)
+        (self.work / 'data' / self.output).write_bytes(data)
+        audit = self.work / 'audit'
+        report = self._report(pool)
+        write_json(audit / 'report.json', report)
+        write_json(audit / 'events.json', self.audit + self.all_data)
+        index = dict(
+            version=5,
+            started=self.started,
+            split=self.split,
+            output=self.output,
+            output_sha256=so.sha(data),
+            history_sha256=self.history_sha256,
+            report_sha256=digest(report),
+            audit_sha256=digest(self.audit + self.all_data),
+            events=[
+                dict(e, weight=int(e['id'] in self.methods), method=self.methods.get(e['id']))
+                for e in pool
+            ],
+            manifest=manifest,
+        )
+        write_json(audit / 'index.json', dict(index, sha256=digest(index)))
+        load_batch(self.work)
+        self._check_boundary()
+        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        self.work.rename(self.destination)
+        self.stage = 'done'
+        self._save()
+        print(
+            self.destination, len(output), 'written', len(self.requests), 'requests', self.stop_reason
+        )
+        return output
+
+    def collect(self, timestamp=None, resume=False):
+        if resume and not timestamp:
+            raise ValueError('Specify the run name to resume')
+        now = self.now()
+        self.name = checked_name(timestamp or now.strftime('%Y%m%d-%H%M%S'))
+        run = self.raw_dir / '.collection' / self.name
+        self.checkpoint = run / 'checkpoint.json'
+        self.work = run / 'staging'
+        print(f'Checkpoint: {self.checkpoint}', flush=True)
+        if resume:
+            state = verified(self.checkpoint)
+            if state['settings'] != self.settings or state['name'] != self.name:
+                raise ValueError('Checkpoint configuration mismatch')
+            state.pop('error')
+            vars(self).update(state)
+            self.stats = Counter(self.stats)
+            self.frozen = verified(run / 'history.json')
+            if digest(self.frozen) != self.history_sha256:
+                raise ValueError('Frozen history mismatch')
+        else:
+            self.started, self.split = now.isoformat(), split(now)
+            if self.settings['holdout'] != (self.split != 'train'):
+                raise ValueError('Wrong entry point for UTC split')
+            if self.checkpoint.exists() or self.stage != 'initial':
+                raise FileExistsError(run)
+            self.frozen = self._history()
+            self.history_sha256 = digest(self.frozen)
+        self.output = f'collected_tle_datas_{self.name}.json'
+        self.destination = self.raw_dir / self.split / self.name
+        if self.destination.exists():
+            if not resume or self.stage not in ('publish', 'done'):
+                raise FileExistsError(self.destination)
+            index = verified(self.destination / 'audit/index.json')
+            if (
+                index['history_sha256'] != self.history_sha256
+                or index['started'] != self.started
+                or index['output'] != self.output
+            ):
+                raise ValueError('batch and checkpoint mismatch')
+            return load_batch(self.destination, self.split)
+        if self.stage == 'done':
+            raise ValueError('Missing committed batch')
+        self._check_boundary()
+        marker = run.parent / f"holdout-{sm.time_utc(self.started).date()}.txt"
+        if not resume:
+            if self.settings['holdout'] and marker.exists():
+                raise FileExistsError(marker)
+            for d in ('raw', 'data', 'audit'):
+                (self.work / d).mkdir(parents=True, exist_ok=True)
+            write_json(run / 'history.json', dict(self.frozen, sha256=self.history_sha256))
+            self.gaps = [0] * len(BINS)
+        else:
+            if self._history() != self.frozen:
+                raise ValueError('History changed')
+            check_raw(self.work, self.requests)
+        if self.split == 'train':
+            self.history = [e for e in self.frozen['anchors'] if e['weight']]
+            counts = Counter(e['layer'] for e in self.history)
+            self.gaps = [
+                max(0, self.settings['min_samples_per_bin'] - counts[i]) for i in range(len(BINS))
+            ]
+        if not resume:
+            self._save()
+        if self.settings['holdout']:
+            claim_holdout(marker, self.name)
+        while self.stage != 'publish':
+            self._check_boundary()
+            try:
+                self._step()
+            except CollectionError as exc:
+                self.failures.append(dict(stage=self.stage, reason=str(exc)))
+                self._save(str(exc))
+                if self.stage in ('expand', 'tle') and (str(exc) == 'budget' or self._remaining() <= 1):
+                    continue
+                if self.stage == 'seal' and not self._remaining():
+                    self.stop_reason = 'unsealed'
+                    self._finish(False)
                 else:
-                    print("✗ Seed pool exhausted")
-                    break
-            
-            # Save checkpoint before this iteration's expansion
-            print(f"\nSaving checkpoint before iteration {iteration} expansion...")
-            self.save_results(timestamp=timestamp)
+                    raise
+            self._save()
+        return self._publish()
 
-            # Expand new seeds
-            print(f"\nQuerying {len(new_seeds)} new satellites...")
-            new_data = self.expand_from_seeds(new_seeds)
-            self.all_data.extend(new_data)
-            self.deduplicate()
-            
-            print(f"Added {len(new_data)} raw records this round")
-        
-        # Final report
-        print(f"\n{'='*60}")
-        print("Collection Complete")
-        print(f"{'='*60}")
-        
-        final_distribution = self.analyze_distribution()
-        self.print_distribution(final_distribution)
 
-        # Fetch TLE data and format output
-        print(f"\n{'='*60}")
-        print("Fetching TLE Data from CelesTrak")
-        print(f"{'='*60}")
-        self.fetch_all_tles()
+def check_raw(batch, requests):
+    for req in requests:
+        key = req.get('sha256')
+        if key and so.sha((batch / 'raw' / key).read_bytes()) != key:
+            raise ValueError('Raw response digest mismatch')
 
-        print(f"\n{'='*60}")
-        print("Formatting Output")
-        print(f"{'='*60}")
-        formatted = self.format_output()
-        
-        return formatted
 
-if __name__ == "__main__":
-    with open('config.json') as _f:
-        _global_cfg = json.load(_f)
-    _dc_cfg = _global_cfg.get('data_collection', {})
+def load_batch(batch, expected_split=None):
+    batch = Path(batch)
+    audit = batch / 'audit'
+    index = verified(audit / 'index.json')
+    if index['version'] != 5 or (expected_split and index['split'] != expected_split):
+        raise ValueError('unexpected collection version or split')
+    report = read_config(audit / 'report.json')
+    events = read_config(audit / 'events.json')
+    if digest(report) != index['report_sha256'] or digest(events) != index['audit_sha256']:
+        raise ValueError('audit changed')
+    requests = report['requests']
+    check_raw(batch, requests)
+    data = (batch / 'data' / index['output']).read_bytes()
+    rows = so.decode(data)
+    ids = [so.content_id(row) for row in rows]
+    if len(set(ids)) != len(ids) or set(ids) != set(index['manifest']):
+        raise ValueError('sample mismatch')
+    if len(rows) != report['written'] or len(rows) != sum(e['weight'] for e in index['events']):
+        raise ValueError('row count mismatch')
+    if so.sha(data) != index['output_sha256']:
+        # A permutation may change the file digest. Reconstruct the original order.
+        lookup = dict(zip(ids, rows))
+        if so.sha(so.encode([lookup[k] for k in index['manifest']])) != index['output_sha256']:
+            raise ValueError('batch digest mismatch')
+    if rows:
+        verify_evidence(batch, index, report, rows)
+    return rows
 
-    config = {
-        'prob_bins': [
-            (1e-10, 1e-8),
-            (1e-8, 1e-6),
-            (1e-6, 1e-5),
-            (1e-5, 1e-4),
-            (1e-4, 1e-3),
-            (1e-3, 1e-2),
-            (1e-2, 0.0)
-        ],
-        'min_samples_per_bin': 30,  
-        'max_iterations': 8,
-        'max_results_per_query': 100,
-        'tle_filter': _dc_cfg.get('tle_filter', {}),
-    }
-    
-    collector = DataCollectionPipeline(config)
-    data = collector.collect()
-    
-    
-    print(f"Total {len(data)} collision events with TLE data")
+
+def verify_evidence(batch, index, report, rows):
+    reqs = report['requests']
+    pages = {}
+    for i, req in enumerate(reqs):
+        if 'version' in req and i in {entry['request'] for entry in report['pages']} | {len(reqs) - 1}:
+            text = (batch / 'raw' / req['sha256']).read_bytes().decode('utf-8-sig')
+            if so.version(text) != report['version']:
+                raise ValueError('version mismatch')
+            pages[i] = parse_page(text)
+    if (
+        not report['sealed']
+        or reqs[-1]['stage'] != 'seal'
+        or len(reqs) - 1 not in pages
+        or not pages
+        or reqs[min(pages)]['url'] != reqs[-1]['url']
+    ):
+        raise ValueError('no closure evidence')
+    by_id = {e['id']: e for e in index['events'] if e['weight']}
+    if set(by_id) != {x['event'] for x in index['manifest'].values()}:
+        raise ValueError('invalid snapshot mapping')
+    for row in rows:
+        binding = index['manifest'][so.content_id(row)]
+        e = by_id[binding['event']]
+        p, r = e['page'], e['orbit_request']
+        source = pages[p][e['row'] - 1]
+        req = reqs[r]
+        if not p < r < len(reqs) - 1 or req['status'] != 200 or source['source'] != req['url']:
+            raise ValueError('wrong evidence chain')
+        raw = (batch / 'raw' / req['sha256']).read_bytes()
+        source['received'] = reqs[p]['received']
+        snapshot = f"{p+1:06d}:{e['row']:06d}:{reqs[p]['sha256']}"
+        if (
+            digest([snapshot, req['sha256'], source['TCA'], source['raw_pc']]) != binding['snapshot']
+            or so.sample(source, raw) != row
+            or so.assess(source, raw, req['received'], report['settings'])['status'] != 'valid'
+        ):
+            raise ValueError('source replay failed')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default='config.json')
+    parser.add_argument('--resume', metavar='RUN')
+    parser.add_argument('--holdout', action='store_true', help='UTC validation/test first batch of day')
+    args = parser.parse_args()
+    pipeline = DataCollectionPipeline(read_config(args.config), holdout=args.holdout)
+    try:
+        pipeline.collect(args.resume, resume=bool(args.resume))
+    except CollectionError as exc:
+        flag = '--holdout ' if args.holdout else ''
+        parser.exit(1, f'{exc}. Resume with {flag}--resume {pipeline.name}\n')
+
+
+if __name__ == '__main__':
+    main()

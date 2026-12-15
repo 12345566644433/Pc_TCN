@@ -1,57 +1,25 @@
-"""
-Run all baseline models and compare results.
-Does NOT modify any existing code.
-
-Usage: python -m train.baseline_runner
-"""
-import numpy as np
-from datetime import datetime
+"""Run all baselines via python -m baseline_models.baseline_runner."""
+import argparse
 from logger import logger, setup_file_handler
+from train.paths import Paths, read_config, run_id
+from baseline_models.baseline_xgboost import train_xgboost
+from baseline_models.baseline_mlp import train_mlp
+from baseline_models.baseline_lstm import train_lstm
+from baseline_models.baseline_evaluate import plot_eval_results, compute_global_metrics
 
 
-def compute_metrics(preds, gts):
-    signed = preds - gts
-    sigma = float(np.std(signed))
-    return {
-        'log10_mae': float(np.mean(np.abs(signed))),
-        'sigma': sigma,
-        'mean_bias': float(np.mean(signed)),
-        'within_1sigma': float(np.mean(np.abs(signed) < sigma) * 100.0),
-        'within_2sigma': float(np.mean(np.abs(signed) < 2 * sigma) * 100.0),
-    }
-
-
-def run_all_baselines():
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    setup_file_handler(f"baselines_{timestamp}")
-
+def run_all_baselines(cfg_path='config.json'):
+    paths = Paths.from_config(read_config(cfg_path))
+    paths.create_outputs()
+    timestamp = run_id()
+    setup_file_handler(f'baselines_{timestamp}', paths.logs)
     results = {}
+    for name, train in [('XGBoost', train_xgboost), ('MLP', train_mlp), ('LSTM', train_lstm)]:
+        result = train(cfg_path, timestamp=timestamp)
+        metrics = compute_global_metrics(result['preds'], result['gts'])
+        plot_eval_results(result['preds'], result['gts'], metrics, name, timestamp, paths)
+        results[name] = result
 
-    # ── XGBoost ──
-    logger.info("\n" + "=" * 60)
-    logger.info("Training XGBoost baseline...")
-    logger.info("=" * 60)
-    from baseline_models.baseline_xgboost import train_xgboost
-    xgb_res = train_xgboost()
-    results['XGBoost'] = compute_metrics(xgb_res['preds'], xgb_res['gts'])
-
-    # ── MLP ──
-    logger.info("\n" + "=" * 60)
-    logger.info("Training MLP baseline...")
-    logger.info("=" * 60)
-    from baseline_models.baseline_mlp import train_mlp
-    mlp_res = train_mlp()
-    results['MLP'] = compute_metrics(mlp_res['preds'], mlp_res['gts'])
-
-    # ── LSTM ──
-    logger.info("\n" + "=" * 60)
-    logger.info("Training LSTM baseline...")
-    logger.info("=" * 60)
-    from baseline_models.baseline_lstm import train_lstm
-    lstm_res = train_lstm()
-    results['LSTM'] = compute_metrics(lstm_res['preds'], lstm_res['gts'])
-
-    # ── Comparison Table ──
     logger.info("\n")
     logger.info("=" * 70)
     logger.info("BASELINE COMPARISON")
@@ -68,18 +36,10 @@ def run_all_baselines():
         )
     logger.info("=" * 70)
 
-    # ── Generate scatter plots ──
-    logger.info("\nGenerating scatter plots for all baselines...")
-    from baseline_models.baseline_evaluate import plot_eval_results, compute_global_metrics
-    for name in ['XGBoost', 'MLP', 'LSTM']:
-        m = results[name]
-        plot_eval_results(m['preds'], m['gts'],
-                          compute_global_metrics(m['preds'], m['gts']),
-                          name, timestamp)
-    logger.info("All baseline evaluation plots saved to figures/")
-
     return results
 
 
 if __name__ == "__main__":
-    run_all_baselines()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default='config.json')
+    run_all_baselines(parser.parse_args().config)

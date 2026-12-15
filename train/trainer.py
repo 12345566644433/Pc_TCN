@@ -2,6 +2,13 @@ import torch
 import numpy as np
 import matplotlib.pyplot as plt
 from logger import logger
+from train.paths import Paths
+import json
+
+
+def selection_score(mae, sigma):
+    """A score below one requires improvement in BOTH historical metrics."""
+    return max(mae / 0.2947, sigma / 0.4409)
 
 
 def _train_one_epoch(model, train_loader, criterion, optimizer, device):
@@ -17,7 +24,8 @@ def _train_one_epoch(model, train_loader, criterion, optimizer, device):
 
         optimizer.zero_grad()
         pred = model(geo_seq, leaf_idx, xgb_pred)
-        loss = (criterion(pred, log_targets) * batch_weights).mean()
+        per_sample = criterion(pred, log_targets).reshape(geo_seq.size(0), -1).mean(1)
+        loss = (per_sample * batch_weights.reshape(-1)).mean()
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -75,10 +83,13 @@ def plot_loss_curve(train_losses, val_losses, filename='figures/loss_curve.png')
 
 def train_model(model, train_loader, val_loader, criterion, val_criterion,
                 optimizer, scheduler, num_epochs=200, device='cuda',
-                patience=20, timestamp=''):
+                patience=20, timestamp='', paths=Paths()):
 
     model.to(device)
     best_log_mae = float("inf")
+    best_score = float('inf')
+    best_sigma = float('inf')
+    history = []
     patience_counter = 0
     train_losses, val_losses = [], []
     best_state = None
@@ -93,9 +104,13 @@ def train_model(model, train_loader, val_loader, criterion, val_criterion,
         val_losses.append(val_loss)
 
         current_lr = optimizer.param_groups[0]["lr"]
-        scheduler.step(log_mae)
+        score = selection_score(log_mae, sigma)
+        scheduler.step(score)
+        history.append(dict(epoch=epoch + 1, train_loss=train_loss, val_loss=val_loss,
+                            mae=log_mae, sigma=sigma, score=score))
 
-        if log_mae < best_log_mae:
+        if score < best_score:
+            best_score, best_sigma = score, sigma
             best_log_mae = log_mae
             patience_counter = 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -120,11 +135,13 @@ def train_model(model, train_loader, val_loader, criterion, val_criterion,
 
     if best_state is not None:
         model.load_state_dict(best_state)
-        torch.save(best_state, f"params/best_model_{timestamp}.pth")
-        logger.info(f"Best model saved (Val MAE={best_log_mae:.4f})")
+        torch.save(best_state, paths.models / f"best_model_{timestamp}.pth")
+        logger.info(f"Best model saved (Val MAE={best_log_mae:.4f}, sigma={best_sigma:.4f}, joint score={best_score:.4f})")
+        with open(paths.logs / f'history_{timestamp}.json', 'w') as f:
+            json.dump(history, f, indent=2)
 
     logger.info("\nFinal evaluation on best model:")
     _validate_one_epoch(model, val_loader, val_criterion, device)
 
-    plot_loss_curve(train_losses, val_losses, filename=f"figures/loss_curve_{timestamp}.png")
+    plot_loss_curve(train_losses, val_losses, filename=paths.figures / f"loss_curve_{timestamp}.png")
     return model

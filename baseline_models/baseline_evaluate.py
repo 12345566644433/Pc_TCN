@@ -1,24 +1,11 @@
-"""
-Evaluate saved baseline models and generate scatter plots (pred vs gt).
-Matches the TCN evaluation plot style from evaluate.py.
-Does NOT modify any existing code.
-
-Usage:
-    python -m train.baseline_evaluate
-    python -m train.baseline_evaluate --xgboost params/xgb_baseline_20260709_171237.pkl
-    python -m train.baseline_evaluate --mlp params/mlp_baseline_20260709_171355.pth
-    python -m train.baseline_evaluate --lstm params/lstm_baseline_20260709_171355.pth
-    python -m train.baseline_evaluate --all  # auto-discover all saved baselines
-"""
-import os
-import json
-import glob
+"""Replay saved baselines using their own dataset version and split configuration."""
+from pathlib import Path
+from train.paths import Paths, read_config, run_id
 import argparse
 import pickle
 import numpy as np
 import matplotlib.pyplot as plt
 import torch
-from datetime import datetime
 from logger import logger
 
 from baseline_models.baseline_dataloader import load_baseline_data
@@ -74,7 +61,7 @@ def compute_breakdown(log_preds, log_gts, global_sigma):
     return rows
 
 
-def plot_eval_results(log_preds, log_gts, metrics, model_name, timestamp=''):
+def plot_eval_results(log_preds, log_gts, metrics, model_name, timestamp='', paths=Paths()):
     log10_errors = np.abs(log_preds - log_gts)
     log10_signed = log_preds - log_gts
     sigma = metrics['sigma']
@@ -155,7 +142,7 @@ def plot_eval_results(log_preds, log_gts, metrics, model_name, timestamp=''):
             cell.set_facecolor('#f7f7f7')
 
     plt.tight_layout()
-    out_path = f'figures/{model_name.lower()}_scatter_{timestamp}.png'
+    out_path = paths.figures / f'{model_name.lower()}_scatter_{timestamp}.png'
     plt.savefig(out_path, dpi=200)
     plt.close()
     logger.info(f"Plot saved to {out_path}")
@@ -163,18 +150,18 @@ def plot_eval_results(log_preds, log_gts, metrics, model_name, timestamp=''):
 
 # ── Model loading and inference ──
 
-def evaluate_xgboost(model_path, X_val, y_val, timestamp=''):
+def evaluate_xgboost(model_path, X_val, y_val, timestamp='', paths=Paths()):
     logger.info(f"\n=== Evaluating XGBoost: {model_path} ===")
     with open(model_path, 'rb') as f:
         model = pickle.load(f)
     preds = model.predict(X_val)
     metrics = compute_global_metrics(preds, y_val)
     log_metrics(metrics, 'XGBoost')
-    plot_eval_results(preds, y_val, metrics, 'XGBoost', timestamp)
+    plot_eval_results(preds, y_val, metrics, 'XGBoost', timestamp, paths)
     return metrics
 
 
-def evaluate_mlp(model_path, X_val, y_val, timestamp=''):
+def evaluate_mlp(model_path, X_val, y_val, timestamp='', paths=Paths()):
     logger.info(f"\n=== Evaluating MLP: {model_path} ===")
     from baseline_models.baseline_mlp import MLP
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -186,11 +173,11 @@ def evaluate_mlp(model_path, X_val, y_val, timestamp=''):
         preds = model(torch.FloatTensor(X_val).to(device)).cpu().numpy().flatten()
     metrics = compute_global_metrics(preds, y_val)
     log_metrics(metrics, 'MLP')
-    plot_eval_results(preds, y_val, metrics, 'MLP', timestamp)
+    plot_eval_results(preds, y_val, metrics, 'MLP', timestamp, paths)
     return metrics
 
 
-def evaluate_lstm(model_path, X_seq_val, y_val, timestamp=''):
+def evaluate_lstm(model_path, X_seq_val, y_val, timestamp='', paths=Paths()):
     logger.info(f"\n=== Evaluating LSTM: {model_path} ===")
     from baseline_models.baseline_lstm import LSTMRegressor
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -210,7 +197,7 @@ def evaluate_lstm(model_path, X_seq_val, y_val, timestamp=''):
 
     metrics = compute_global_metrics(preds, y_val)
     log_metrics(metrics, 'LSTM')
-    plot_eval_results(preds, y_val, metrics, 'LSTM', timestamp)
+    plot_eval_results(preds, y_val, metrics, 'LSTM', timestamp, paths)
     return metrics
 
 
@@ -222,77 +209,40 @@ def log_metrics(metrics, name):
 
 # ── Main ──
 
-def discover_models():
-    """Auto-discover saved baseline models in params/"""
+def discover_models(paths):
     models = {}
-    xgb_files = sorted(glob.glob('params/xgb_baseline_*.pkl'))
-    mlp_files = sorted(glob.glob('params/mlp_baseline_*.pth'))
-    lstm_files = sorted(glob.glob('params/lstm_baseline_*.pth'))
-    if xgb_files:
-        models['xgboost'] = xgb_files[-1]  # latest
-    if mlp_files:
-        models['mlp'] = mlp_files[-1]
-    if lstm_files:
-        models['lstm'] = lstm_files[-1]
+    for name, pattern in [('xgboost', 'xgb_baseline_*.pkl'), ('mlp', 'mlp_baseline_*.pth'),
+                          ('lstm', 'lstm_baseline_*.pth')]:
+        files = sorted(paths.models.glob(pattern))
+        if files:
+            models[name] = files[-1]
     return models
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Evaluate baseline models with scatter plots')
-    parser.add_argument('--xgboost', type=str, default=None, help='Path to XGBoost model (.pkl)')
-    parser.add_argument('--mlp', type=str, default=None, help='Path to MLP model (.pth)')
-    parser.add_argument('--lstm', type=str, default=None, help='Path to LSTM model (.pth)')
-    parser.add_argument('--all', action='store_true', help='Auto-discover and evaluate all saved baselines')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default='config.json')
+    parser.add_argument('--all', action='store_true')
+    evaluators = {'xgboost': evaluate_xgboost, 'mlp': evaluate_mlp, 'lstm': evaluate_lstm}
+    for name in evaluators:
+        parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()
-
-    cfg = json.load(open('config.json'))
-    data_cfg = cfg['data']
-
-    # Load data
-    X_flat_val, X_seq_val, y_val = load_baseline_data(
-        data_cfg['feature_path'], data_cfg['label_path'],
-        test_size=data_cfg['test_size'], random_state=data_cfg['random_state'],
-        use_last_timestep=True,
-    )
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    if args.all:
-        models = discover_models()
-        if not models:
-            logger.error("No saved baseline models found in params/")
-            return
-        logger.info(f"Discovered models: {list(models.keys())}")
-    else:
-        models = {}
-        if args.xgboost:
-            models['xgboost'] = args.xgboost
-        if args.mlp:
-            models['mlp'] = args.mlp
-        if args.lstm:
-            models['lstm'] = args.lstm
-
+    paths = Paths.from_config(read_config(args.config))
+    paths.create_outputs()
+    models = {name: getattr(args, name) for name in evaluators if getattr(args, name)}
+    if args.all or not models:
+        models = discover_models(paths)
     if not models:
-        logger.info("No models specified. Use --all or --xgboost/--mlp/--lstm.")
-        logger.info("Auto-discovering...")
-        models = discover_models()
-        if not models:
-            logger.error("No saved baseline models found in params/")
-            return
-
+        parser.error(f'No baseline models found in {paths.models}')
+    timestamp = run_id()
     all_metrics = {}
-
-    if 'xgboost' in models:
-        m = evaluate_xgboost(models['xgboost'], X_flat_val, y_val, timestamp)
-        all_metrics['XGBoost'] = m
-
-    if 'mlp' in models:
-        m = evaluate_mlp(models['mlp'], X_flat_val, y_val, timestamp)
-        all_metrics['MLP'] = m
-
-    if 'lstm' in models:
-        m = evaluate_lstm(models['lstm'], X_seq_val, y_val, timestamp)
-        all_metrics['LSTM'] = m
+    for name, model in models.items():
+        cfg = read_config(model.with_suffix('.json'))
+        if not cfg['data'].get('manifest_sha256'):
+            raise ValueError(f'Missing dataset fingerprint for {model}')
+        flat, seq, y = load_baseline_data(cfg)
+        inputs = seq if name == 'lstm' else flat
+        all_metrics[name] = evaluators[name](model, inputs, y, timestamp, paths)
 
     # Summary comparison
     if len(all_metrics) > 1:

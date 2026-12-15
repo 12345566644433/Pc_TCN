@@ -1,12 +1,11 @@
 """
 LSTM baseline for Pc prediction.
-Does NOT modify any existing code.
 """
 import json
 import torch
 import torch.nn as nn
 import numpy as np
-from datetime import datetime
+from train.paths import Paths, read_config, run_id
 from logger import logger
 from baseline_models.baseline_dataloader import load_baseline_data
 
@@ -31,28 +30,25 @@ class LSTMRegressor(nn.Module):
 
     def forward(self, x):
         # x: (batch, seq_len, input_dim)
-        out, _ = self.lstm(x)          # (batch, seq_len, hidden*2)
-        out = out[:, -1, :]             # last timestep hidden state
-        return self.head(out)
+        _, (hidden, _) = self.lstm(x)
+        # The last two states cover the full sequence in opposite directions.
+        return self.head(torch.cat([hidden[-2], hidden[-1]], dim=1))
 
 
-def train_lstm(cfg_path='config.json'):
-    cfg = json.load(open(cfg_path))
-    data_cfg = cfg['data']
+def train_lstm(cfg_path='config.json', *, timestamp=None):
+    cfg = read_config(cfg_path)
+    paths = Paths.from_config(cfg)
+    paths.create_outputs()
+    timestamp = timestamp or run_id()
+    options = cfg.get('baseline', {})
 
     logger.info("=== LSTM Baseline ===")
 
     _, _, X_seq_train, X_seq_val, y_train, y_val = load_baseline_data(
-        data_cfg['feature_path'],
-        data_cfg['label_path'],
-        test_size=data_cfg['test_size'],
-        random_state=data_cfg['random_state'],
-        use_last_timestep=True,
-        return_train=True,
-    )
+        cfg, use_last_timestep=True, return_train=True)
     logger.info(f"X_seq_train: {X_seq_train.shape}, X_seq_val: {X_seq_val.shape}")
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = options.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')
     logger.info(f"Using device: {device}")
 
     X_train_t = torch.FloatTensor(X_seq_train).to(device)
@@ -69,7 +65,7 @@ def train_lstm(cfg_path='config.json'):
     best_state = None
     patience = 30
     patience_counter = 0
-    num_epochs = 300
+    num_epochs = options.get('num_epochs', 300)
     batch_size = 32
 
     for epoch in range(num_epochs):
@@ -124,11 +120,13 @@ def train_lstm(cfg_path='config.json'):
     logger.info(f"  Within 1σ      : {within_1sigma:.1f}%")
     logger.info(f"  Within 2σ      : {within_2sigma:.1f}%")
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    torch.save(best_state, f'params/lstm_baseline_{timestamp}.pth')
-    logger.info(f"Model saved to params/lstm_baseline_{timestamp}.pth")
+    model_path = paths.models / f'lstm_baseline_{timestamp}.pth'
+    torch.save(best_state, model_path)
+    model_path.with_suffix('.json').write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+    logger.info('Model saved to %s', model_path)
 
     return {
+        'model_path': str(model_path),
         'log10_mae': log10_mae,
         'sigma': sigma,
         'mean_bias': mean_bias,
@@ -141,6 +139,7 @@ def train_lstm(cfg_path='config.json'):
 
 if __name__ == "__main__":
     from logger import setup_file_handler
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    setup_file_handler(f"lstm_{ts}")
-    train_lstm()
+    paths = Paths.from_config(read_config())
+    ts = run_id()
+    setup_file_handler(f"lstm_{ts}", paths.logs)
+    train_lstm(timestamp=ts)

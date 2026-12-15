@@ -1,11 +1,9 @@
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
-import os
+from train.paths import Paths, read_config
+import json
 from logger import logger
-
-if not os.path.exists('logs'):
-    os.makedirs('logs', exist_ok=True)
 
 def format_breakdown_value(value, suffix=''):
     if value is None:
@@ -13,9 +11,9 @@ def format_breakdown_value(value, suffix=''):
     return f"{value:.1f}{suffix}" if suffix else f"{value:+.4f}" if value < 0 else f"{value:.4f}"
 
 
-def load_best_model(model, device, timestamp=''):
+def load_best_model(model, device, timestamp='', paths=Paths()):
     model.load_state_dict(
-        torch.load(f'params/best_model_{timestamp}.pth', map_location=device, weights_only=True),
+        torch.load(paths.models / f'best_model_{timestamp}.pth', map_location=device, weights_only=True),
         strict=True)
     model.eval()
     model.to(device)
@@ -39,7 +37,7 @@ def compute_global_metrics(log_preds, log_gts):
     signed = log_preds - log_gts
     errors = np.abs(signed)
     sigma  = float(np.std(signed))
-    return {
+    result = {
         'mean_bias': float(np.mean(signed)),
         'sigma': sigma,
         'within_1sigma': float(np.mean(errors < sigma) * 100.0),
@@ -47,6 +45,12 @@ def compute_global_metrics(log_preds, log_gts):
         'log10_mae': float(np.mean(errors)),
         'log10_median': float(np.median(errors)),
     }
+    band = (log_gts >= -4) & (log_gts < -3)
+    result.update(band_count=int(band.sum()),
+        band_bias=float(signed[band].mean()) if band.any() else None,
+        band_mae=float(errors[band].mean()) if band.any() else None,
+        band_sigma=float(signed[band].std()) if band.any() else None)
+    return result
 
 
 def compute_breakdown(log_preds, log_gts, global_sigma):
@@ -108,7 +112,7 @@ def print_breakdown(breakdown_rows):
 
 
 
-def plot_eval_results(log_preds, log_gts, metrics, breakdown_rows, timestamp=''):
+def plot_eval_results(log_preds, log_gts, metrics, breakdown_rows, timestamp='', paths=Paths()):
     log10_errors = np.abs(log_preds - log_gts)
     log10_signed = log_preds - log_gts
     sigma = metrics['sigma']
@@ -195,20 +199,107 @@ def plot_eval_results(log_preds, log_gts, metrics, breakdown_rows, timestamp='')
             cell.set_facecolor('#f7f7f7')
 
     plt.tight_layout()
-    plt.savefig(f'figures/prediction_scatter_{timestamp}.png', dpi=200)
+    plt.savefig(paths.figures / f'prediction_scatter_{timestamp}.png', dpi=200)
     plt.close()
-    logger.info("Evaluation plots saved to 'figures/' directory")
+    logger.info('Evaluation plots saved to %s', paths.figures)
 
 
 def evaluate_best_model(model, val_loader, val_labels, device='cuda',
-                        timestamp=''):
-    model = load_best_model(model, device, timestamp=timestamp)
+                        timestamp='', paths=Paths(), read_only=False):
+    model = load_best_model(model, device, timestamp=timestamp, paths=paths)
     log_preds, log_gts = run_inference(model, val_loader, device)
+    return save_evaluation(log_preds, log_gts, timestamp, paths, read_only)
 
+
+def save_evaluation(log_preds, log_gts, timestamp, paths=Paths(), read_only=False):
     metrics = compute_global_metrics(log_preds, log_gts)
+    metrics['beats_baseline'] = metrics['log10_mae'] < 0.2947 and metrics['sigma'] < 0.4409
+    config_path = paths.models / f'config_{timestamp}.json'
+    if config_path.exists():
+        parent = read_config(config_path).get('fine_tuning', {}).get('parent')
+        if parent:
+            with np.load(paths.models / f'predictions_{parent}.npz') as reference:
+                if not np.array_equal(log_gts, reference['targets']):
+                    raise ValueError('Fine-tuning evaluation targets differ from parent')
+                ref = compute_global_metrics(reference['predictions'], reference['targets'])
+            metrics['focus_reference'] = parent
+            metrics['beats_focus_reference'] = (
+                metrics['band_bias'] is not None and ref['band_bias'] is not None and
+                abs(metrics['band_bias']) < abs(ref['band_bias']) and
+                metrics['sigma'] < ref['sigma'] and metrics['log10_mae'] <= ref['log10_mae'])
+    if read_only:
+        return metrics
+    paths.create_outputs()
+    with open(paths.logs / f'metrics_{timestamp}.json', 'w') as f:
+        json.dump(metrics, f, indent=2)
+    np.savez(paths.models / f'predictions_{timestamp}.npz', predictions=log_preds, targets=log_gts)
     breakdown_rows = compute_breakdown(log_preds, log_gts, metrics['sigma'])
 
     print_global_summary(metrics, len(log_gts))
     print_breakdown(breakdown_rows)
 
-    plot_eval_results(log_preds, log_gts, metrics, breakdown_rows, timestamp=timestamp)
+    plot_eval_results(log_preds, log_gts, metrics, breakdown_rows, timestamp=timestamp, paths=paths)
+    return metrics
+
+
+def evaluate_saved_run(timestamp, device=None, *, paths=Paths(), read_only=True):
+    """Reload the saved scaler, split, tree model and neural model; no fitting."""
+    from torch.utils.data import DataLoader
+    from train.data_utils import engineer_features, validated_run_data
+    from train.dataset import HybridDataset
+    from train.models import HybridPcModel, XGBoostUncertaintyBranch
+
+    torch.set_num_threads(4)
+    device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    cfg = paths.saved_config(timestamp)
+    raw, labels, saved = validated_run_data(cfg, paths, timestamp)
+    indices = saved['val_indices']
+    unc_dim = int(saved['unc_dim'])
+    features = ((engineer_features(raw[indices], unc_dim) - saved['mean']) / saved['std']).astype(np.float32)
+    labels = labels[indices]
+    labels = np.clip(np.log10(np.maximum(labels, 1e-10)),
+                     cfg['training']['log_target_min'], cfg['training']['log_target_max'])
+    geo, unc = features[:, :, :-unc_dim], features[:, 0, -unc_dim:]
+    if cfg['model'].get('head_type') == 'hist':
+        import joblib
+        from threadpoolctl import threadpool_limits
+        from train.models import GeoTCNEncoder
+        mc = cfg['model']
+        encoder = GeoTCNEncoder(geo.shape[-1], mc['num_channels'], mc['kernel_size'], mc['dropout'])
+        encoder.load_state_dict(torch.load(paths.models / f'encoder_{timestamp}.pth', map_location='cpu', weights_only=True))
+        encoder.to(device).eval()
+        with torch.no_grad():
+            encoded = np.concatenate([encoder(torch.from_numpy(geo[i:i+256]).to(device)).cpu().numpy()
+                                      for i in range(0, len(geo), 256)])
+        head = joblib.load(paths.models / f'hist_head_{timestamp}.joblib')
+        with threadpool_limits(limits=4):
+            predictions = head.predict(np.c_[encoded, unc])
+        return save_evaluation(predictions, labels.astype(np.float32), timestamp, paths, read_only)
+    branch = XGBoostUncertaintyBranch(**cfg['xgboost'])
+    branch.model.load_model(paths.models / f'xgb_{timestamp}.json')
+    leaves, pred = branch.transform(unc)
+    dataset = HybridDataset(geo, leaves, pred, labels, seq_length=cfg['data']['seq_length'])
+    loader = DataLoader(dataset, batch_size=cfg['training']['batch_size'])
+    mc, ec = cfg['model'], cfg['xgb_leaf_embed']
+    model = HybridPcModel(geo_dim=geo.shape[2], n_trees=leaves.shape[1],
+        max_leaves=ec['max_leaves'], tcn_channels=mc['num_channels'],
+        tcn_kernel=mc['kernel_size'], tcn_dropout=mc['dropout'],
+        leaf_embed_dim=ec['embed_dim'], unc_out_dim=ec['out_dim'],
+        head_dims=cfg['regression_head']['dims'], fusion=mc.get('fusion', 'film'))
+    return evaluate_best_model(model, loader, labels, device, timestamp, paths, read_only)
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Evaluate a saved run without retraining')
+    parser.add_argument('--timestamp', required=True)
+    parser.add_argument('--device', default=None)
+    parser.add_argument('--config', default='config.json', help='Output directories for locating a run')
+    parser.add_argument('--read-only', action='store_true',
+                        help='Print metrics only, without a log summary. Replay never overwrites artifacts.')
+    args = parser.parse_args()
+    result = evaluate_saved_run(args.timestamp, args.device, paths=Paths.from_config(read_config(args.config)))
+    if not args.read_only:
+        logger.info('Read-only replay %s, MAE %.6f, sigma %.6f',
+                    args.timestamp, result['log10_mae'], result['sigma'])
+    print(json.dumps(result, indent=2))
